@@ -11,6 +11,8 @@ with a bare system Python silently produces an exe missing cv2/PyQt6 extras.
 import subprocess
 import sys
 import os
+import tempfile
+from contextlib import nullcontext
 
 # Modules mediaflow.py imports at top level — all must be present at build time
 REQUIRED_MODULES = ["cv2", "numpy", "PyQt6", "PyQt6.QtMultimedia"]
@@ -29,6 +31,21 @@ def find_build_python(script_dir):
         return [venv_python]
     # 3. Fall back to whatever python invoked us
     return [sys.executable]
+
+
+def packaging_environment(python_exe):
+    env = os.environ.copy()
+    if os.name == "nt":
+        # Qt uses Windows' ICU ABI. Searching unrelated development tools on
+        # PATH can bundle a different icuuc.dll and prevent QtWidgets loading.
+        # PyInstaller discovers wheel DLLs via its package hooks.
+        windows = os.environ["SystemRoot"]
+        env["PATH"] = os.pathsep.join((
+            os.path.dirname(os.path.abspath(python_exe)),
+            os.path.join(windows, "System32"),
+            windows,
+        ))
+    return env
 
 
 def preflight_check(cmd_prefix):
@@ -68,7 +85,8 @@ def ensure_output_unlocked(script_dir):
     if not os.path.exists(exe_path):
         return
     try:
-        os.remove(exe_path)
+        with open(exe_path, "r+b"):
+            pass
     except OSError:
         running = ""
         try:
@@ -121,6 +139,7 @@ def main():
         "--name", "MediaFlow",
         "--add-data", f"logo.png{os.pathsep}.",
         "--add-data", f"logo.ico{os.pathsep}.",
+        "--add-data", f"assets/library-cover.jpg{os.pathsep}assets",
         "--icon", "logo.ico",
         "--exclude-module", "PyQt6.QtWebEngineWidgets",
         "--exclude-module", "PyQt6.QtWebEngineCore",
@@ -137,9 +156,15 @@ def main():
     print("=" * 50)
     print("  MediaFlow — Building .exe")
     print("=" * 50)
-    print(f"\nCommand: {' '.join(cmd)}\n")
-
-    result = subprocess.run(cmd, cwd=script_dir)
+    dist_dir = os.path.join(script_dir, "dist")
+    os.makedirs(dist_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dist_dir) if os.name == "nt" else nullcontext() as staging:
+        if staging:
+            cmd.extend(["--distpath", staging])
+        print(f"\nCommand: {' '.join(cmd)}\n")
+        result = subprocess.run(cmd, cwd=script_dir, env=packaging_environment(cmd_prefix[0]))
+        if staging and result.returncode == 0:
+            os.replace(os.path.join(staging, "MediaFlow.exe"), os.path.join(dist_dir, "MediaFlow.exe"))
 
     if result.returncode == 0:
         exe_path = os.path.join(script_dir, "dist", "MediaFlow.exe")

@@ -18,8 +18,11 @@ import shlex
 import math
 import logging
 import threading
+import tempfile
 import weakref
+import studio_theme
 from datetime import datetime, timedelta
+from decimal import Decimal
 import numpy as np
 import cv2
 
@@ -56,52 +59,6 @@ elif sys.platform == "darwin":
     BASE_FONT_FAMILY = "SF Pro Text"
 else:
     BASE_FONT_FAMILY = "Ubuntu"
-
-# ─── Nebula design tokens ────────────────────────────────────────────────────
-# Single source of truth for the futuristic skin. Same hues as before, but
-# deeper backgrounds, higher-contrast text and an electric cyan "live" accent.
-class Nebula:
-    BG0 = "#07060F"      # window abyss (dark)
-    BG1 = "#0B0918"      # sidebar / layer 1 (dark)
-    BG2 = "#15122B"      # glass panel base (dark)
-    ACCENT = "#8B5CF6"   # violet — primary actions
-    ACCENT2 = "#22D3EE"  # electric cyan — active/live states (watch, focus, selection stripe)
-    TEXT = "#ECECF4"     # primary text (dark) — better contrast than the old #e0e0e0
-    TEXT_DIM = "#8E8AA8"
-    ACCENT_L = "#6D28D9"   # violet (light theme)
-    ACCENT2_L = "#0891B2"  # cyan (light theme)
-    TEXT_L = "#0F172A"
-    TEXT_DIM_L = "#64748B"
-
-
-def apply_glow(widget, color=None, radius=20, alpha=110):
-    """Attach a soft neon glow to a widget (QGraphicsDropShadowEffect).
-
-    Pass color=None to remove. Kept subtle on purpose — glow marks ACTIVE or
-    PRIMARY things only; everything glowing means nothing glows.
-    """
-    if widget is None:
-        return None
-    if color is None:
-        try:
-            widget.setGraphicsEffect(None)
-        except (RuntimeError, TypeError, AttributeError):
-            pass
-        return None
-    try:
-        eff = QGraphicsDropShadowEffect(widget)
-        eff.setBlurRadius(max(0, radius))
-        eff.setOffset(0, 0)
-        c = QColor(color)
-        if not c.isValid():
-            return None
-        c.setAlpha(max(0, min(255, int(alpha))))
-        eff.setColor(c)
-        widget.setGraphicsEffect(eff)
-        return eff
-    except (RuntimeError, TypeError, AttributeError):
-        return None
-
 
 def _safe_int(val, default=0):
     """int() that tolerates ffprobe's 'N/A' / None / float strings / missing values."""
@@ -140,7 +97,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, pyqtSlot, QPropertyAnimation, QEasingCurve,
     QTimer, QSize, QRect, QUrl, QPoint, QPointF, QRectF, QEvent, QObject, QThreadPool, QRunnable,
-    QEventLoop, QDate, QDateTime
+    QEventLoop, QDate, QDateTime, QPersistentModelIndex
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtGui import (
@@ -604,14 +561,14 @@ def matches_query(info: 'MediaInfo', query_str: str, preview_name: str = "") -> 
                     if rating not in ('', '-', '—', 'unrated', 'none'): return False
                 elif ',' in val:
                     if rating not in [x.strip() for x in val.split(',')]: return False
-                elif val.startswith('>=') and val[2:].strip().isdigit():
-                    if not rating.isdigit() or int(rating) < int(val[2:].strip()): return False
-                elif val.startswith('>') and val[1:].strip().isdigit():
-                    if not rating.isdigit() or int(rating) <= int(val[1:].strip()): return False
-                elif val.startswith('<=') and val[2:].strip().isdigit():
-                    if not rating.isdigit() or int(rating) > int(val[2:].strip()): return False
-                elif val.startswith('<') and val[1:].strip().isdigit():
-                    if not rating.isdigit() or int(rating) >= int(val[1:].strip()): return False
+                elif val.startswith('>=') and val[2:].strip().isdecimal():
+                    if not rating.isdecimal() or Decimal(rating) < Decimal(val[2:].strip()): return False
+                elif val.startswith('>') and val[1:].strip().isdecimal():
+                    if not rating.isdecimal() or Decimal(rating) <= Decimal(val[1:].strip()): return False
+                elif val.startswith('<=') and val[2:].strip().isdecimal():
+                    if not rating.isdecimal() or Decimal(rating) > Decimal(val[2:].strip()): return False
+                elif val.startswith('<') and val[1:].strip().isdecimal():
+                    if not rating.isdecimal() or Decimal(rating) >= Decimal(val[1:].strip()): return False
                 else:
                     if rating != val: return False
             elif key in ['tag', 'tags', '-tag', '-tags']:
@@ -1050,53 +1007,39 @@ def _rounded_pixmap(source: QPixmap | QImage, width: int, height: int, radius: i
     return target
 
 
-def _create_fallback_art_pixmap(width: int, height: int, radius: int = 12) -> QPixmap:
-    """Generate a high-res vector art fallback with deep gradient and music note."""
-    pix = QPixmap(width, height)
+def _fallback_record_image(width: int, height: int, radius: int) -> QImage:
+    """Draw a grooved record on a muted green sleeve for tracks without cover art."""
+    pix = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
     pix.fill(Qt.GlobalColor.transparent)
+    if pix.isNull():
+        return pix
+
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    path = QPainterPath()
-    path.addRoundedRect(QRectF(0, 0, width, height), radius, radius)
-    painter.setClipPath(path)
-
-    grad = QLinearGradient(0, 0, width, height)
-    grad.setColorAt(0.0, QColor("#1e1b4b"))
-    grad.setColorAt(0.5, QColor("#312e81"))
-    grad.setColorAt(1.0, QColor("#4338ca"))
-    painter.fillRect(QRect(0, 0, width, height), grad)
-
-    note_size = min(width, height) * 0.45
-    cx = width / 2.0
-    cy = height / 2.0
-    painter.save()
-    painter.translate(cx, cy)
-    scale_f = note_size / 24.0
-    painter.scale(scale_f, scale_f)
-    painter.translate(-12, -12)
-
-    note_color = QColor("#c4b5fd")
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, width, height), radius, radius)
+    painter.setClipPath(clip)
+    painter.fillRect(pix.rect(), QColor("#849F93"))
+    size = min(width, height)
+    center = QPointF(width * .60, height * .55)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QBrush(note_color))
-    painter.drawEllipse(QRectF(4, 13, 6, 5))
-    painter.drawEllipse(QRectF(14, 11, 6, 5))
-
-    stem_pen = QPen(note_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-    painter.setPen(stem_pen)
-    painter.drawLine(QPointF(9.5, 15), QPointF(9.5, 5))
-    painter.drawLine(QPointF(19.5, 13), QPointF(19.5, 3))
-
-    beam_path = QPainterPath()
-    beam_path.moveTo(9.5, 5)
-    beam_path.lineTo(19.5, 3)
-    beam_path.lineTo(19.5, 6.5)
-    beam_path.lineTo(9.5, 8.5)
-    beam_path.closeSubpath()
-    painter.setBrush(QBrush(note_color))
-    painter.drawPath(beam_path)
-    painter.restore()
+    painter.setBrush(QColor("#23312E"))
+    painter.drawEllipse(center, size * .44, size * .44)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor("#42534C"), max(.65, size / 420)))
+    for fraction in (.21, .25, .29, .33, .37, .405):
+        painter.drawEllipse(center, size * fraction, size * fraction)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#DDD2AB"))
+    painter.drawEllipse(center, size * .145, size * .145)
+    painter.setBrush(QColor("#27342E"))
+    painter.drawEllipse(center, size * .018, size * .018)
     painter.end()
     return pix
+
+
+def _create_fallback_art_pixmap(width: int, height: int, radius: int = 12) -> QPixmap:
+    return QPixmap.fromImage(_fallback_record_image(width, height, radius))
 
 
 def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 120, height: int = 68) -> QImage | None:
@@ -1113,53 +1056,15 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
             if art_img is not None and not art_img.isNull():
                 qimg_scaled = art_img.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
                 canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-                canvas.fill(QColor("#0f0c29"))
+                canvas.fill(Qt.GlobalColor.transparent)
                 with QPainter(canvas) as painter:
                     painter.drawImage((width - qimg_scaled.width()) // 2, (height - qimg_scaled.height()) // 2, qimg_scaled)
                 return canvas
 
-            # Fallback to a styled vector note on dark gradient if no art exists
-            canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-            with QPainter(canvas) as painter:
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                grad = QLinearGradient(0, 0, width, height)
-                grad.setColorAt(0.0, QColor("#1e1b4b"))
-                grad.setColorAt(1.0, QColor("#312e81"))
-                painter.fillRect(QRect(0, 0, width, height), grad)
-
-                note_size = min(width, height) * 0.55
-                cx = width / 2.0
-                cy = height / 2.0
-                painter.save()
-                painter.translate(cx, cy)
-                scale_f = note_size / 24.0
-                painter.scale(scale_f, scale_f)
-                painter.translate(-12, -12)
-
-                note_color = QColor("#c4b5fd")
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(note_color))
-                painter.drawEllipse(QRectF(4, 13, 6, 5))
-                painter.drawEllipse(QRectF(14, 11, 6, 5))
-
-                stem_pen = QPen(note_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-                painter.setPen(stem_pen)
-                painter.drawLine(QPointF(9.5, 15), QPointF(9.5, 5))
-                painter.drawLine(QPointF(19.5, 13), QPointF(19.5, 3))
-
-                beam_path = QPainterPath()
-                beam_path.moveTo(9.5, 5)
-                beam_path.lineTo(19.5, 3)
-                beam_path.lineTo(19.5, 6.5)
-                beam_path.lineTo(9.5, 8.5)
-                beam_path.closeSubpath()
-                painter.setBrush(QBrush(note_color))
-                painter.drawPath(beam_path)
-                painter.restore()
-            return canvas
+            return _fallback_record_image(width, height, 3)
         if media_type == 'pdf':
             img = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-            img.fill(QColor("#1e1b4b"))
+            img.fill(QColor("#253031"))
             with QPainter(img) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setFont(QFont(BASE_FONT_FAMILY, 14, QFont.Weight.Bold))
@@ -1224,7 +1129,7 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
                 if not qimg_read.isNull():
                     qimg_scaled = qimg_read.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
                     canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-                    canvas.fill(QColor("#1e1b4b"))
+                    canvas.fill(Qt.GlobalColor.transparent)
                     with QPainter(canvas) as painter:
                         painter.drawImage((width - qimg_scaled.width()) // 2, (height - qimg_scaled.height()) // 2, qimg_scaled)
                     return canvas
@@ -1252,7 +1157,7 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
         bytes_per_line = new_w * 3
         qimg = QImage(frame.data, new_w, new_h, bytes_per_line, QImage.Format.Format_RGB888).copy()
         canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-        canvas.fill(QColor("#1e1b4b"))
+        canvas.fill(Qt.GlobalColor.transparent)
         with QPainter(canvas) as painter:
             painter.drawImage((width - new_w) // 2, (height - new_h) // 2, qimg)
         return canvas
@@ -1478,7 +1383,7 @@ _ICON_COLOR_OVERRIDE = None  # per-theme accent for vector icons (set by apply_t
 
 
 def set_icon_accent(color_hex):
-    """Point vector icons at the active theme's accent color (None = default violet)."""
+    """Set the shared icon ink for the current color scheme."""
     global _ICON_COLOR_OVERRIDE
     _ICON_COLOR_OVERRIDE = color_hex
 
@@ -1494,22 +1399,17 @@ def get_vector_icon(name: str, is_dark: bool, color_override: str = None) -> QIc
 
 
 def _build_vector_icon(name: str, is_dark: bool, color_override: str = None) -> QIcon:
-    accent = color_override or _ICON_COLOR_OVERRIDE
+    tokens = studio_theme.colors(is_dark)
     if color_override:
         color_hex = color_override
-    elif name in ['delete', 'clear', 'mute', 'stop', 'close', 'btnSettingsRemove']:
-        color_hex = '#f87171' if is_dark else '#dc2626'
-    elif name in ['process', 'play', 'pause', 'valid', 'check']:
-        color_hex = '#34d399' if is_dark else '#059669'
-    elif name in ['warning']:
-        color_hex = '#fbbf24' if is_dark else '#d97706'
-    elif name in ['video', 'image', 'audio', 'star', 'save', 'plus', 'pdf', 'relocate',
-                  'stats', 'watch', 'filter', 'duplicate', 'tag', 'columns', 'presets',
-                  'scissors', 'trim', 'info', 'prev', 'next', 'shuffle', 'repeat',
-                  'repeat_one', 'popout']:
-        color_hex = accent or ('#a78bfa' if is_dark else '#6366f1')
+    elif name == "warning":
+        color_hex = tokens["warning"]
+    elif name in ("delete", "btnSettingsRemove"):
+        color_hex = tokens["danger"]
+    elif name in ("valid", "check"):
+        color_hex = tokens["success"]
     else:
-        color_hex = accent or ('#c4b5fd' if is_dark else '#4338ca')
+        color_hex = _ICON_COLOR_OVERRIDE or tokens["muted"]
 
     icon = QIcon()
     color = QColor(color_hex)
@@ -1522,7 +1422,7 @@ def _build_vector_icon(name: str, is_dark: bool, color_override: str = None) -> 
         s = size_val / 24.0
         painter.scale(s, s)
         
-        pen = QPen(color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        pen = QPen(color, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         
@@ -2266,107 +2166,54 @@ class EditableCellComboBox(QComboBox):
 
 class NoTextDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
-        painter.save()
-        # H4 FIX: QStyledItemDelegate inherits QObject not QWidget;
-        # use self.parent().window() instead of self.window()
-        is_dark = True
-        top_win = getattr(self.parent(), 'window', lambda: None)()
-        if top_win and hasattr(top_win, 'current_theme'):
-            is_dark = (top_win.current_theme == 'dark')
-
-        
-        # Draw background selection/hover only
-        if option.state & QStyle.StateFlag.State_Selected:
-            bg_color = QColor(99, 102, 241, 64) if is_dark else QColor(99, 102, 241, 45)
-            painter.fillRect(option.rect, bg_color)
-            # Nebula: cyan edge stripe marks the active row ONLY on column 0
-            if index.column() == 0:
-                stripe = QColor(Nebula.ACCENT2) if is_dark else QColor(Nebula.ACCENT2_L)
-                painter.fillRect(option.rect.x(), option.rect.y(), 3, option.rect.height(), stripe)
-        elif option.state & QStyle.StateFlag.State_MouseOver:
-            bg_color = QColor(255, 255, 255, 12) if is_dark else QColor(0, 0, 0, 10)
-            painter.fillRect(option.rect, bg_color)
-            
-        widget = None
-        if hasattr(self.parent(), 'table'):
-            widget = self.parent().table.cellWidget(index.row(), index.column())
-            
-        if widget is None:
-            painter.restore()
+        table = getattr(self.parent(), "table", None)
+        if table is None or table.cellWidget(index.row(), index.column()) is None:
             super().paint(painter, option, index)
-        else:
-            painter.restore()
+            return
+
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+            if index.column() == 0:
+                painter.fillRect(option.rect.x(), option.rect.y(), 3, option.rect.height(), option.palette.link())
+        elif option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(option.rect, option.palette.light())
+
 
 class StatusBadgeDelegate(QStyledItemDelegate):
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-
     def paint(self, painter, option, index):
         opt = option.__class__(option)
         self.initStyleOption(opt, index)
-        
+        text = opt.text.lstrip("✓⚠✕⚠️ ").strip()
+        if not text or text == "—":
+            super().paint(painter, option, index)
+            return
+
+        tokens = studio_theme.colors(opt.palette.base().color().lightness() < 128)
+        if "Valid" in text:
+            dot = QColor(tokens["success"])
+        elif "Unsupported" in text or "Error" in text:
+            dot = QColor(tokens["danger"])
+        elif "Dup" in text:
+            dot = QColor(tokens["warning"])
+        elif "Renamed" in text:
+            dot = opt.palette.link().color()
+        else:
+            dot = QColor(tokens["muted"])
+
+        # Draw the regular item background, including selection and focus.
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        
-        is_dark = getattr(self.parent(), 'window', lambda: None)()
-        is_dark = getattr(is_dark, 'current_theme', 'dark') == 'dark' if is_dark else True
-        
-        if opt.state & QStyle.StateFlag.State_Selected:
-            bg_color = QColor(99, 102, 241, 46) if is_dark else QColor(99, 102, 241, 30)
-            painter.fillRect(opt.rect, bg_color)
-            # Nebula: cyan edge stripe marks the active row ONLY on column 0
-            if index.column() == 0:
-                stripe = QColor(Nebula.ACCENT2) if is_dark else QColor(Nebula.ACCENT2_L)
-                painter.fillRect(opt.rect.x(), opt.rect.y(), 3, opt.rect.height(), stripe)
-        elif opt.state & QStyle.StateFlag.State_MouseOver:
-            bg_color = QColor(255, 255, 255, 12) if is_dark else QColor(0, 0, 0, 10)
-            painter.fillRect(opt.rect, bg_color)
-            
-        raw_text = opt.text
-        if not raw_text or raw_text == "—":
-            super().paint(painter, option, index)
-            painter.restore()
-            return
-            
-        text = raw_text.lstrip("✓⚠✕⚠️ ").strip()
-        badge_bg = QColor(255, 255, 255, 15)
-        badge_fg = QColor("#9ca3af") if is_dark else QColor("#4b5563")
-        
-        if "Valid" in raw_text:
-            badge_bg = QColor(16, 185, 129, 30) if is_dark else QColor(16, 185, 129, 25)
-            badge_fg = QColor("#34d399") if is_dark else QColor("#059669")
-        elif "Unsupported" in raw_text or "Error" in raw_text:
-            badge_bg = QColor(239, 68, 68, 30) if is_dark else QColor(239, 68, 68, 25)
-            badge_fg = QColor("#f87171") if is_dark else QColor("#dc2626")
-        elif "Renamed" in raw_text:
-            badge_bg = QColor(99, 102, 241, 30) if is_dark else QColor(99, 102, 241, 25)
-            badge_fg = QColor("#c4b5fd") if is_dark else QColor("#4338ca")
-        elif "Dup" in raw_text:
-            badge_bg = QColor(245, 158, 11, 30) if is_dark else QColor(245, 158, 11, 25)
-            badge_fg = QColor("#facc15") if is_dark else QColor("#d97706")
-            
-        badge_height = 22
-        y_offset = (opt.rect.height() - badge_height) // 2
-        
-        badge_font = QFont(BASE_FONT_FAMILY, 9, QFont.Weight.DemiBold)
-        painter.setFont(badge_font)
-        fm = painter.fontMetrics()
-        text_w = fm.horizontalAdvance(text)
-        badge_width = min(opt.rect.width() - 8, max(64, text_w + 24))
-        x_offset = opt.rect.x() + (opt.rect.width() - badge_width) // 2
-        badge_rect = QRect(x_offset, opt.rect.y() + y_offset, badge_width, badge_height)
-        
-        painter.setBrush(badge_bg)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(QRectF(badge_rect), 5, 5)
-
-        # Nebula: 5px status dot
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(badge_fg)
-        painter.drawEllipse(QRectF(badge_rect.x() + 8, badge_rect.center().y() - 2.5, 5.0, 5.0))
-        painter.setPen(badge_fg)
-        text_rect = QRect(badge_rect.x() + 18, badge_rect.y(), badge_rect.width() - 20, badge_rect.height())
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.setBrush(dot)
+        painter.drawEllipse(QPointF(opt.rect.x() + 10, opt.rect.center().y()), 2.5, 2.5)
+        text_rect = opt.rect.adjusted(20, 0, -5, 0)
+        painter.setFont(opt.font)
+        painter.setPen(opt.palette.text().color())
+        label = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, text_rect.width()))
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
         painter.restore()
 
 
@@ -2381,412 +2228,12 @@ class NumericTableWidgetItem(QTableWidgetItem):
         if self_key is not None and other_key is not None:
             try: return self_key < other_key
             except TypeError: pass
-        def split_alphanumeric(t): return [(0, int(c)) if c.isdigit() else (1, c.lower()) for c in re.split(r'(\d+)', t) if c]
+        def split_alphanumeric(t):
+            return [(0, Decimal(c)) if c.isdecimal() else (1, c.lower())
+                    for c in re.split(r'(\d+)', t) if c]
         return split_alphanumeric(self.text()) < split_alphanumeric(other.text())
 
 # ─── Theme Manager ──────────────────────────────────────────────────────────────
-
-DARK_STYLESHEET = """
-QMainWindow { background: #07060F; }
-QWidget { color: #ECECF4; font-family: 'Segoe UI', 'Inter', sans-serif; }
-#sidebar { background: #0B0918; border-right: 1px solid #1E1A3A; min-width: 230px; max-width: 230px; }
-#titleLabel { font-size: 20px; font-weight: 800; color: #ffffff; letter-spacing: 2px; margin-top: 10px; }
-#subtitleLabel { font-size: 10px; font-weight: 600; color: #a78bfa; letter-spacing: 1.5px; text-transform: uppercase; margin-top: 2px; }
-#smartSidebarTitle { font-size: 11px; font-weight: 700; color: #7c7c9a; letter-spacing: 1.5px; text-transform: uppercase; margin-left: 12px; }
-#navButton { background: transparent; color: #9ca3af; text-align: left; padding: 12px 24px; font-size: 13px; font-weight: 600; letter-spacing: 0.5px; border-radius: 8px; margin: 4px 16px; border: 1px solid transparent; }
-#navButton:hover { background: rgba(139, 92, 246, 0.08); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.15); }
-#navButton[active="true"] { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6D28D9, stop:1 #8B5CF6); color: #ffffff; border: 1px solid rgba(124, 58, 237, 0.3); border-left: 3px solid #22D3EE; font-weight: 700; }
-#controlPanel { background: #121027; border: 1px solid #29234A; border-radius: 16px; padding: 14px 18px; }
-#filterPanel { background: #0F0D20; border: 1px solid #29234A; border-radius: 12px; padding: 10px 16px; margin-bottom: 8px; }
-#advancedFilterPanel { background: #0F0D20; border: 1px solid #29234A; border-radius: 12px; padding: 10px 16px; margin-bottom: 8px; }
-#statsPanel { background: #121027; border: 1px solid #29234A; border-left: 4px solid #8B5CF6; border-radius: 8px; padding: 0px; }
-#statValue { font-size: 18px; font-weight: 800; color: #ffffff; margin: 0; padding: 0; }
-#statLabel { font-size: 9px; color: #a78bfa; text-transform: uppercase; letter-spacing: 1px; font-weight: bold; margin: 0; padding: 0; }
-QPushButton { border: none; border-radius: 8px; padding: 8px 18px; font-size: 12px; font-weight: 600; letter-spacing: 0.4px; }
-#btnSelectFolder { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #8b5cf6); color: white; min-width: 180px; }
-/* Compact padding for control-panel action buttons */
-#btnLoadFiles, #btnStopLoading, #btnClearAll, #btnWatch, #btnViewMode, #btnTogglePreview, #btnToggleStats, #btnBatchEdit, #btnBatchTag, #btnFindDuplicates, #btnDelete, #btnProcessAll, #btnUndo, #btnRedo, #btnRelocate { padding-left: 12px; padding-right: 12px; }
-
-#btnSelectFolder:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #7c3aed); }
-#btnSelectFolder:pressed { background: #4338ca; }
-#btnSelectFolder:disabled { background: rgba(255, 255, 255, 0.05); color: rgba(255, 255, 255, 0.2); }
-#btnProcessAll { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #06d6a0); color: white; min-width: 130px; font-size: 13px; font-weight: 700; padding: 10px 22px; }
-#btnProcessAll:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #10b981); }
-#btnProcessAll:pressed { background: #047857; }
-#btnProcessAll:disabled { background: rgba(255, 255, 255, 0.05); color: rgba(255, 255, 255, 0.2); }
-#btnClearAll, #btnDelete, #btnStopLoading { background: rgba(255, 255, 255, 0.03); color: #c4b5fd; border: 1px solid rgba(239, 68, 68, 0.25); min-width: 95px; }
-#btnClearAll:hover, #btnDelete:hover, #btnStopLoading:hover { background: rgba(239, 68, 68, 0.2); color: #ffffff; border: 1px solid #ef4444; }
-#btnClearAll:pressed, #btnDelete:pressed, #btnStopLoading:pressed { background: #b91c1c; color: #ffffff; }
-#btnClearAll:disabled, #btnDelete:disabled, #btnStopLoading:disabled { background: transparent; color: rgba(255, 255, 255, 0.15); border: 1px solid rgba(255, 255, 255, 0.05); }
-#btnWatch { background: rgba(255, 255, 255, 0.05); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.2); min-width: 90px; }
-#btnWatch:checked { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.5); }
-#btnLoadFiles, #btnBatchEdit, #btnBatchTag, #btnFindDuplicates, #btnRelocate, #btnUndo, #btnRedo { background: rgba(255, 255, 255, 0.045); color: #ECECF4; border: 1px solid rgba(139, 92, 246, 0.25); min-width: 100px; }
-#btnLoadFiles:hover, #btnBatchEdit:hover, #btnBatchTag:hover, #btnFindDuplicates:hover, #btnRelocate:hover, #btnUndo:hover, #btnRedo:hover { background: rgba(139, 92, 246, 0.15); color: #ffffff; border: 1px solid #8b5cf6; }
-#btnLoadFiles:pressed, #btnBatchEdit:pressed, #btnBatchTag:pressed, #btnFindDuplicates:pressed, #btnRelocate:pressed, #btnUndo:pressed, #btnRedo:pressed { background: rgba(139, 92, 246, 0.3); }
-#btnLoadFiles:disabled, #btnBatchEdit:disabled, #btnBatchTag:disabled, #btnFindDuplicates:disabled, #btnRelocate:disabled, #btnUndo:disabled, #btnRedo:disabled { background: transparent; color: rgba(255, 255, 255, 0.15); border: 1px solid rgba(255, 255, 255, 0.05); }
-#btnViewMode, #btnTogglePreview, #btnToggleStats { background: rgba(167, 139, 250, 0.12); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.25); min-width: 90px; padding: 6px 12px; font-size: 11px; border-radius: 6px; }
-#btnViewMode:hover, #btnTogglePreview:hover, #btnToggleStats:hover { background: rgba(167, 139, 250, 0.22); color: #ffffff; }
-#btnViewMode:pressed, #btnTogglePreview:pressed, #btnToggleStats:pressed { background: rgba(139, 92, 246, 0.35); }
-#btnViewMode:checked, #btnTogglePreview:checked, #btnToggleStats:checked { background: rgba(99, 102, 241, 0.4); color: #ffffff; border: 1px solid rgba(99, 102, 241, 0.6); }
-#btnViewMode:disabled, #btnTogglePreview:disabled, #btnToggleStats:disabled { background: transparent; color: rgba(255, 255, 255, 0.05); }
-#previewPanel, #statsSidePanel { background: #121027; border: 1px solid #29234A; border-radius: 12px; }
-#sidePanelStack { background: transparent; border: none; }
-#sidebarDivider { background-color: #1E1A3A; height: 1px; max-height: 1px; margin: 8px 0; }
-#sidebarToolHeader { font-size: 10px; font-weight: 700; color: #8E8AA8; letter-spacing: 1.2px; text-transform: uppercase; padding: 2px 4px 4px 4px; }
-#sidebarToolButton { background: transparent; color: #9ca3af; text-align: left; padding: 5px 8px; font-size: 11px; font-weight: 500; border-radius: 6px; border: 1px solid transparent; min-height: 26px; }
-#sidebarToolButton:hover { background: rgba(139, 92, 246, 0.12); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.25); }
-#sidebarToolButton:pressed { background: rgba(139, 92, 246, 0.25); color: #ffffff; }
-#inspectorActionButton, #inspectorActionsFrame QPushButton { background: transparent; color: #9ca3af; text-align: center; padding: 6px 10px; font-size: 11px; font-weight: 500; border-radius: 6px; border: 1px solid transparent; min-height: 28px; }
-#inspectorActionButton:hover, #inspectorActionsFrame QPushButton:hover { background: rgba(139, 92, 246, 0.14); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.28); }
-#inspectorActionButton:pressed, #inspectorActionsFrame QPushButton:pressed { background: rgba(139, 92, 246, 0.25); color: #ffffff; }
-#vDivider { background-color: rgba(139, 92, 246, 0.25); width: 1px; max-width: 1px; margin: 4px 6px; }
-QPushButton[class="filter-chip"] { background: rgba(139, 92, 246, 0.15); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.35); border-radius: 12px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
-QPushButton[class="filter-chip"]:hover { background: rgba(139, 92, 246, 0.28); color: #ffffff; border: 1px solid #8b5cf6; }
-#filterResultCount { color: #a78bfa; font-size: 11px; font-weight: 600; padding: 0 4px; }
-QTableWidget { background: rgba(16, 13, 34, 0.72); border: 1px solid rgba(139, 92, 246, 0.18); border-radius: 14px; gridline-color: rgba(139, 92, 246, 0.07); selection-background-color: rgba(99, 102, 241, 0.25); font-size: 12px; outline: none; }
-QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid rgba(139, 92, 246, 0.06); }
-QTableWidget::item:selected { background: rgba(99, 102, 241, 0.18); }
-QTableWidget::item:hover { background: rgba(34, 211, 238, 0.05); }
-QHeaderView::section { background: #0F0D20; color: #8E8AA8; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; padding: 10px 12px; border: none; border-bottom: 2px solid rgba(139, 92, 246, 0.35); border-right: 1px solid rgba(139, 92, 246, 0.08); }
-
-QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px; }
-QScrollBar::handle:vertical { background: rgba(167, 139, 250, 0.35); border-radius: 4px; min-height: 30px; }
-QScrollBar::handle:vertical:hover { background: rgba(167, 139, 250, 0.55); }
-QScrollBar:horizontal { background: transparent; height: 8px; margin: 2px 4px; }
-QScrollBar::handle:horizontal { background: rgba(167, 139, 250, 0.35); border-radius: 4px; min-width: 30px; }
-QScrollBar::handle:horizontal:hover { background: rgba(167, 139, 250, 0.55); }
-QLineEdit { background: rgba(34, 30, 68, 0.8); border: 1px solid rgba(139, 92, 246, 0.28); border-radius: 6px; padding: 4px 8px; color: #ECECF4; font-size: 12px; }
-QLineEdit:focus { border: 1px solid #22D3EE; background: rgba(42, 37, 84, 0.9); }
-EditableCellLineEdit { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 8px; color: #ECECF4; font-size: 12px; }
-EditableCellLineEdit:hover { background: rgba(255, 255, 255, 0.04); border: 1px dashed rgba(139, 92, 246, 0.35); }
-EditableCellLineEdit:focus { background: rgba(42, 37, 84, 0.9); border: 1px solid #22D3EE; color: #ffffff; }
-QComboBox { background: rgba(34, 30, 68, 0.8); border: 1px solid rgba(139, 92, 246, 0.28); border-radius: 6px; padding: 4px 8px; color: #ECECF4; font-size: 12px; min-width: 55px; }
-#searchComboBox { background: rgba(34, 30, 68, 0.8); border: 1px solid rgba(139, 92, 246, 0.28); border-radius: 6px; }
-#searchComboBox QLineEdit { background: transparent; border: none; padding: 4px 8px; color: #ECECF4; font-size: 12px; }
-QComboBox QAbstractItemView { background: #1e1b4b; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 6px; selection-background-color: rgba(99, 102, 241, 0.4); color: #e0e0e0; }
-QProgressBar { background: rgba(30, 27, 75, 0.6); border: 1px solid rgba(167, 139, 250, 0.15); border-radius: 8px; text-align: center; color: #a78bfa; font-size: 11px; font-weight: 600; height: 18px; }
-QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #a78bfa); border-radius: 7px; }
-#statusBar { background: rgba(15, 12, 41, 0.5); border-top: 1px solid rgba(167, 139, 250, 0.1); padding: 6px 16px; font-size: 11px; color: #7c7c9a; }
-#statusLabelReady { color: #34d399; } #statusLabelWarning { color: #fbbf24; } #statusLabelError { color: #f87171; }
-#folderPathLabel { color: #9ca3af; font-size: 12px; padding: 0 8px; }
-QToolTip { background: #1e1b4b; color: #e0e0e0; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 6px; padding: 6px 10px; font-size: 12px; }
-#thumbnailLabel { border: 1px solid rgba(167, 139, 250, 0.2); border-radius: 6px; background: rgba(30, 27, 75, 0.4); }
-#headerBar { background: rgba(15, 12, 41, 0.4); border-bottom: 1px solid rgba(167, 139, 250, 0.12); min-height: 52px; }
-#pageTitle { font-size: 18px; font-weight: 700; color: #ffffff; letter-spacing: 0.5px; }
-#settingsPanel { background: #121027; border: 1px solid #29234A; border-radius: 12px; }
-#settingsPanel QListWidget { background: rgba(30, 27, 75, 0.6); border: 1px solid rgba(167, 139, 250, 0.2); border-radius: 8px; padding: 4px; font-size: 11px; color: #c4b5fd; min-height: 100px; }
-#settingsPanel QListWidget::item:selected { background: rgba(99, 102, 241, 0.25); color: #e0e0e0; }
-#settingsPanel QListWidget::item:hover { background: rgba(99, 102, 241, 0.12); }
-#btnSettingsAdd { background: rgba(99, 102, 241, 0.2); color: #a78bfa; border: 1px solid rgba(99, 102, 241, 0.3); border-radius: 8px; padding: 8px 8px; font-size: 12px; }
-#btnSettingsAdd:hover { background: rgba(99, 102, 241, 0.35); color: #ffffff; }
-#btnSettingsAdd:pressed { background: #4338ca; }
-#btnSettingsRemove { background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.25); border-radius: 8px; padding: 8px 16px; font-size: 12px; }
-#btnSettingsRemove:hover { background: rgba(239, 68, 68, 0.22); color: #ffffff; }
-#btnSettingsRemove:pressed { background: #b91c1c; }
-QGroupBox { background: rgba(30, 27, 75, 0.3); border: 1px solid rgba(167, 139, 250, 0.15); border-radius: 10px; margin-top: 12px; padding: 16px 10px 10px 10px; font-size: 13px; font-weight: 600; color: #a78bfa; }
-QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; padding: 2px 10px; color: #c4b5fd; }
-QScrollArea { background: transparent; border: none; }
-/* FIX: a QScrollArea's viewport is a plain QWidget that keeps auto-filling
-   with the PALETTE Window color captured when it was first polished — after a
-   theme switch it renders the OLD theme's color (dark bands in light mode /
-   light blocks in dark mode). Force scroll contents transparent so the themed
-   parent background (#sidebar / #settingsPanel) shows through instead. */
-QScrollArea > QWidget > QWidget { background: transparent; }
-#btnGlobalMute, #btnSettingsToggle { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 8px; padding: 0px; font-size: 16px; }
-#btnGlobalMute:hover, #btnSettingsToggle:hover { background: rgba(167, 139, 250, 0.3); color: #ffffff; }
-#btnGlobalMute:pressed, #btnSettingsToggle:pressed { background: rgba(99, 102, 241, 0.4); }
-#btnHelp { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 18px; padding: 0px; font-size: 16px; font-weight: bold; }
-#btnHelp:hover { background: rgba(167, 139, 250, 0.3); color: #ffffff; }
-#btnHelp:pressed { background: rgba(99, 102, 241, 0.4); }
-#btnCloseSettings, #btnClosePreview { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; padding: 0px; font-weight: bold; font-size: 12px; }
-#btnCloseSettings:hover, #btnClosePreview:hover { background: rgba(239, 68, 68, 0.3); color: #ffffff; }
-#btnCloseSettings:pressed, #btnClosePreview:pressed { background: #b91c1c; }
-#btnAdvancedFilter { background: rgba(255, 255, 255, 0.05); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.2); padding: 6px 12px; font-size: 11px; }
-#btnAdvancedFilter:hover { background: rgba(167, 139, 250, 0.15); border: 1px solid rgba(167, 139, 250, 0.3); color: #ffffff; }
-#btnAdvancedFilter:checked { background: rgba(139, 92, 246, 0.2); border: 1px solid #8b5cf6; color: #ffffff; }
-#btnAddSmartFolder { background: rgba(99, 102, 241, 0.2); color: #a78bfa; border: 1px solid rgba(99, 102, 241, 0.3); border-radius: 4px; padding: 0px; font-size: 14px; font-weight: bold; }
-#btnAddSmartFolder:hover { background: rgba(99, 102, 241, 0.4); color: #ffffff; }
-#btnAddSmartFolder:pressed { background: #4338ca; }
-#btnSaveSearch { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 6px; padding: 0px; font-size: 14px; }
-#btnSaveSearch:hover { background: rgba(167, 139, 250, 0.3); color: #ffffff; }
-#btnSaveSearch:pressed { background: rgba(99, 102, 241, 0.4); }
-#btnPlay, #btnMute { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.3); border-radius: 6px; padding: 0px; font-size: 14px; }
-#btnPlay:hover, #btnMute:hover { background: rgba(167, 139, 250, 0.3); color: #ffffff; }
-#btnPlay:pressed, #btnMute:pressed { background: rgba(99, 102, 241, 0.4); }
-#btnClearVP, #btnClearIO, #btnClearAP, #btnClearFF { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; padding: 0px; }
-#btnClearVP:hover, #btnClearIO:hover, #btnClearAP:hover, #btnClearFF:hover { background: rgba(239, 68, 68, 0.3); color: #ffffff; }
-#btnClearVP:pressed, #btnClearIO:pressed, #btnClearAP:pressed, #btnClearFF:pressed { background: #b91c1c; }
-#appPathLabel { font-size: 13px; color: #ffffff; font-weight: 600; }
-QLabel[heading="true"] { font-size: 12px; font-weight: 700; color: #a78bfa; text-transform: uppercase; letter-spacing: 1px; margin-top: 6px; }
-
-/* ── Nebula additions (dark) ── */
-QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus { border: 1px solid #22D3EE; }
-QComboBox:focus { border: 1px solid #22D3EE; }
-#emptyTitle { font-size: 24px; font-weight: 800; color: #ECECF4; letter-spacing: 0.5px; }
-#emptySub { color: #8E8AA8; font-size: 13px; }
-#emptySteps { color: #6E6A8C; font-size: 12px; }
-"""
-
-LIGHT_STYLESHEET = """
-QMainWindow { background: #f8fafc; }
-QWidget { color: #0f172a; font-family: 'Segoe UI', 'Inter', sans-serif; }
-#sidebar { background: #ffffff; border-right: 1px solid #e2e8f0; min-width: 230px; max-width: 230px; }
-#titleLabel { font-size: 20px; font-weight: 800; color: #0f172a; letter-spacing: 2px; margin-top: 10px; }
-#subtitleLabel { font-size: 10px; font-weight: 700; color: #6366f1; letter-spacing: 1.5px; text-transform: uppercase; margin-top: 2px; }
-#smartSidebarTitle { font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 1.5px; text-transform: uppercase; margin-left: 12px; }
-#navButton { background: transparent; color: #475569; text-align: left; padding: 12px 24px; font-size: 13px; font-weight: 600; letter-spacing: 0.5px; border-radius: 8px; margin: 4px 16px; border: 1px solid transparent; }
-#navButton:hover { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
-#navButton[active="true"] { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #EDE9FE, stop:1 #E0E7FF); color: #4338CA; border: 1px solid #C7D2FE; border-left: 3px solid #0891B2; font-weight: 700; }
-#controlPanel { background: #ffffff; border: 1px solid #E5E9F0; border-radius: 16px; padding: 14px 18px; }
-#filterPanel { background: #f8fafc; border: 1px solid #E5E9F0; border-radius: 12px; padding: 10px 16px; margin-bottom: 8px; }
-#advancedFilterPanel { background: #f8fafc; border: 1px solid #E5E9F0; border-radius: 12px; padding: 10px 16px; margin-bottom: 8px; }
-#statsPanel { background: #ffffff; border: 1px solid #E5E9F0; border-left: 4px solid #6366f1; border-radius: 8px; padding: 0px; }
-#statValue { font-size: 18px; font-weight: 800; color: #0f172a; margin: 0; padding: 0; }
-#statLabel { font-size: 9px; color: #6366f1; text-transform: uppercase; letter-spacing: 1px; font-weight: bold; margin: 0; padding: 0; }
-QPushButton { border: none; border-radius: 8px; padding: 8px 18px; font-size: 12px; font-weight: 600; letter-spacing: 0.4px; }
-#btnSelectFolder { background: #6366f1; color: white; min-width: 180px; }
-/* Compact padding for control-panel action buttons */
-#btnLoadFiles, #btnStopLoading, #btnClearAll, #btnWatch, #btnViewMode, #btnTogglePreview, #btnToggleStats, #btnBatchEdit, #btnBatchTag, #btnFindDuplicates, #btnDelete, #btnProcessAll, #btnUndo, #btnRedo, #btnRelocate { padding-left: 12px; padding-right: 12px; }
-
-#btnSelectFolder:hover { background: #4f46e5; }
-#btnSelectFolder:pressed { background: #3730a3; }
-#btnSelectFolder:disabled { background: #cbd5e1; color: #94a3b8; }
-#btnProcessAll { background: #10b981; color: white; min-width: 130px; font-size: 13px; font-weight: 700; padding: 10px 22px; }
-#btnProcessAll:hover { background: #059669; }
-#btnProcessAll:pressed { background: #047857; }
-#btnProcessAll:disabled { background: #e2e8f0; color: #94a3b8; }
-#btnClearAll, #btnDelete, #btnStopLoading { background: #ffffff; color: #64748b; border: 1px solid #fca5a5; min-width: 95px; }
-#btnClearAll:hover, #btnDelete:hover, #btnStopLoading:hover { background: #fee2e2; color: #dc2626; border: 1px solid #ef4444; }
-#btnClearAll:pressed, #btnDelete:pressed, #btnStopLoading:pressed { background: #ef4444; color: #ffffff; }
-#btnClearAll:disabled, #btnDelete:disabled, #btnStopLoading:disabled { background: #f8fafc; color: #cbd5e1; border: 1px solid #e2e8f0; }
-#btnWatch { background: #ffffff; color: #475569; border: 1px solid #cbd5e1; min-width: 90px; }
-#btnWatch:checked { background: #ecfdf5; color: #059669; border: 1px solid #6ee7b7; }
-#btnLoadFiles, #btnBatchEdit, #btnBatchTag, #btnFindDuplicates, #btnRelocate, #btnUndo, #btnRedo { background: #ffffff; color: #334155; border: 1px solid #cbd5e1; min-width: 100px; }
-#btnLoadFiles:hover, #btnBatchEdit:hover, #btnBatchTag:hover, #btnFindDuplicates:hover, #btnRelocate:hover, #btnUndo:hover, #btnRedo:hover { background: #f1f5f9; color: #0f172a; border: 1px solid #6366f1; }
-#btnLoadFiles:pressed, #btnBatchEdit:pressed, #btnBatchTag:pressed, #btnFindDuplicates:pressed, #btnRelocate:pressed, #btnUndo:pressed, #btnRedo:pressed { background: #e2e8f0; }
-#btnLoadFiles:disabled, #btnBatchEdit:disabled, #btnBatchTag:disabled, #btnFindDuplicates:disabled, #btnRelocate:disabled, #btnUndo:disabled, #btnRedo:disabled { background: #f8fafc; color: #94a3b8; border: 1px solid #e2e8f0; }
-#btnViewMode, #btnTogglePreview, #btnToggleStats { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; min-width: 90px; padding: 6px 12px; font-size: 11px; border-radius: 6px; }
-#btnViewMode:hover, #btnTogglePreview:hover, #btnToggleStats:hover { background: #e2e8f0; color: #0f172a; }
-#btnViewMode:pressed, #btnTogglePreview:pressed, #btnToggleStats:pressed { background: #cbd5e1; }
-#btnViewMode:checked, #btnTogglePreview:checked, #btnToggleStats:checked { background: #e0e7ff; color: #4338ca; border: 1px solid #c7d2fe; }
-#previewPanel, #statsSidePanel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; }
-#sidePanelStack { background: transparent; border: none; }
-#sidebarDivider { background-color: #e2e8f0; height: 1px; max-height: 1px; margin: 8px 0; }
-#sidebarToolHeader { font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 1.2px; text-transform: uppercase; padding: 2px 4px 4px 4px; }
-#sidebarToolButton { background: transparent; color: #475569; text-align: left; padding: 5px 8px; font-size: 11px; font-weight: 500; border-radius: 6px; border: 1px solid transparent; min-height: 26px; }
-#sidebarToolButton:hover { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
-#sidebarToolButton:pressed { background: #e2e8f0; color: #0f172a; }
-#inspectorActionButton, #inspectorActionsFrame QPushButton { background: transparent; color: #475569; text-align: center; padding: 6px 10px; font-size: 11px; font-weight: 500; border-radius: 6px; border: 1px solid transparent; min-height: 28px; }
-#inspectorActionButton:hover, #inspectorActionsFrame QPushButton:hover { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
-#inspectorActionButton:pressed, #inspectorActionsFrame QPushButton:pressed { background: #e2e8f0; color: #0f172a; }
-#vDivider { background-color: #cbd5e1; width: 1px; max-width: 1px; margin: 4px 6px; }
-QPushButton[class="filter-chip"] { background: #e0e7ff; color: #4338ca; border: 1px solid #c7d2fe; border-radius: 12px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
-QPushButton[class="filter-chip"]:hover { background: #c7d2fe; color: #3730a3; border: 1px solid #818cf8; }
-#filterResultCount { color: #4338ca; font-size: 11px; font-weight: 600; padding: 0 4px; }
-QTableWidget { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; gridline-color: #f1f5f9; selection-background-color: #e0e7ff; font-size: 12px; outline: none; }
-QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid #f1f5f9; }
-QTableWidget::item:selected { background: #e0e7ff; color: #0f172a; }
-QHeaderView::section { background: #f8fafc; color: #475569; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; padding: 10px 12px; border: none; border-bottom: 2px solid #cbd5e1; border-right: 1px solid #e2e8f0; }
-
-QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px; }
-QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 4px; min-height: 30px; }
-QScrollBar::handle:vertical:hover { background: #94a3b8; }
-QScrollBar:horizontal { background: transparent; height: 8px; margin: 2px 4px; }
-QScrollBar::handle:horizontal { background: #cbd5e1; border-radius: 4px; min-width: 30px; }
-QScrollBar::handle:horizontal:hover { background: #94a3b8; }
-QLineEdit { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px 8px; color: #0f172a; font-size: 12px; }
-QLineEdit:focus { border: 1px solid #6366f1; }
-EditableCellLineEdit { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 8px; color: #0f172a; font-size: 12px; }
-EditableCellLineEdit:hover { background: rgba(0, 0, 0, 0.03); border: 1px dashed rgba(99, 102, 241, 0.35); }
-EditableCellLineEdit:focus { background: #ffffff; border: 1px solid #6366f1; color: #0f172a; }
-QComboBox { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px 8px; color: #0f172a; font-size: 12px; min-width: 55px; }
-#searchComboBox { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; }
-#searchComboBox QLineEdit { background: transparent; border: none; padding: 4px 8px; color: #0f172a; font-size: 12px; }
-QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #cbd5e1; selection-background-color: #e0e7ff; color: #0f172a; }
-QProgressBar { background: #e2e8f0; border: none; border-radius: 8px; text-align: center; color: #4338ca; font-size: 11px; font-weight: 600; height: 18px; }
-QProgressBar::chunk { background: #6366f1; border-radius: 7px; }
-#statusBar { background: #f8fafc; border-top: 1px solid #e2e8f0; padding: 6px 16px; font-size: 11px; color: #64748b; }
-#statusLabelReady { color: #059669; } #statusLabelWarning { color: #d97706; } #statusLabelError { color: #dc2626; }
-#folderPathLabel { color: #64748b; font-size: 12px; padding: 0 8px; }
-QToolTip { background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
-#thumbnailLabel { border: 1px solid #cbd5e1; border-radius: 6px; background: #f1f5f9; }
-#headerBar { background: #ffffff; border-bottom: 1px solid #e2e8f0; min-height: 52px; }
-#pageTitle { font-size: 18px; font-weight: 700; color: #0f172a; letter-spacing: 0.5px; }
-#settingsPanel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; }
-#settingsPanel QListWidget { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 4px; font-size: 11px; color: #0f172a; min-height: 100px; }
-#settingsPanel QListWidget::item:selected { background: #e0e7ff; color: #0f172a; }
-#settingsPanel QListWidget::item:hover { background: #f1f5f9; }
-#btnSettingsAdd { background: #e0e7ff; color: #4338ca; border: 1px solid #c7d2fe; border-radius: 8px; padding: 8px 8px; font-size: 12px; }
-#btnSettingsAdd:hover { background: #c7d2fe; color: #3730a3; }
-#btnSettingsAdd:pressed { background: #4338ca; }
-#btnSettingsRemove { background: #fee2e2; color: #dc2626; border: 1px solid #fecaca; border-radius: 8px; padding: 8px 16px; font-size: 12px; }
-#btnSettingsRemove:hover { background: #fca5a5; color: #b91c1c; }
-#btnSettingsRemove:pressed { background: #ef4444; }
-QGroupBox { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; margin-top: 12px; padding: 16px 10px 10px 10px; font-size: 13px; font-weight: 600; color: #334155; }
-QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; padding: 2px 10px; color: #4338ca; }
-QScrollArea { background: transparent; border: none; }
-/* FIX: see matching rule in DARK_STYLESHEET — prevents stale viewport
-   backgrounds after theme switches */
-QScrollArea > QWidget > QWidget { background: transparent; }
-#btnGlobalMute, #btnSettingsToggle { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0px; font-size: 16px; }
-#btnGlobalMute:hover, #btnSettingsToggle:hover { background: #e2e8f0; color: #0f172a; }
-#btnGlobalMute:pressed, #btnSettingsToggle:pressed { background: #cbd5e1; }
-#btnHelp { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; border-radius: 18px; padding: 0px; font-size: 16px; font-weight: bold; }
-#btnHelp:hover { background: #e2e8f0; color: #0f172a; }
-#btnHelp:pressed { background: #cbd5e1; }
-#btnCloseSettings, #btnClosePreview { background: #fee2e2; color: #dc2626; border: 1px solid #fecaca; border-radius: 6px; padding: 0px; font-weight: bold; font-size: 12px; }
-#btnCloseSettings:hover, #btnClosePreview:hover { background: #fca5a5; color: #b91c1c; }
-#btnCloseSettings:pressed, #btnClosePreview:pressed { background: #ef4444; }
-#btnAdvancedFilter { background: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; padding: 6px 12px; font-size: 11px; }
-#btnAdvancedFilter:hover { background: #e2e8f0; border: 1px solid #94a3b8; color: #334155; }
-#btnAdvancedFilter:checked { background: #e0e7ff; border: 1px solid #6366f1; color: #4338ca; }
-#btnAddSmartFolder { background: #e0e7ff; color: #4338ca; border: 1px solid #c7d2fe; border-radius: 4px; padding: 0px; font-size: 14px; font-weight: bold; }
-#btnAddSmartFolder:hover { background: #c7d2fe; color: #3730a3; }
-#btnAddSmartFolder:pressed { background: #4338ca; }
-#btnSaveSearch { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; border-radius: 6px; padding: 0px; font-size: 14px; }
-#btnSaveSearch:hover { background: #e2e8f0; color: #0f172a; }
-#btnSaveSearch:pressed { background: #cbd5e1; }
-#btnPlay, #btnMute { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; border-radius: 6px; padding: 0px; font-size: 14px; }
-#btnPlay:hover, #btnMute:hover { background: #e2e8f0; color: #0f172a; }
-#btnPlay:pressed, #btnMute:pressed { background: #cbd5e1; }
-#btnClearVP, #btnClearIO, #btnClearAP, #btnClearFF { background: #fee2e2; color: #dc2626; border: 1px solid #fecaca; border-radius: 6px; padding: 0px; }
-#btnClearVP:hover, #btnClearIO:hover, #btnClearAP:hover, #btnClearFF:hover { background: #fca5a5; color: #b91c1c; }
-#btnClearVP:pressed, #btnClearIO:pressed, #btnClearAP:pressed, #btnClearFF:pressed { background: #ef4444; }
-#appPathLabel { font-size: 13px; color: #0f172a; font-weight: 600; }
-QLabel[heading="true"] { font-size: 12px; font-weight: 700; color: #4338ca; text-transform: uppercase; letter-spacing: 1px; margin-top: 6px; }
-
-/* ── Nebula additions (light) ── */
-QTableWidget::item:hover { background: rgba(2, 132, 199, 0.05); }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus { border: 1px solid #0891B2; }
-#emptyTitle { font-size: 24px; font-weight: 800; color: #0F172A; letter-spacing: 0.5px; }
-#emptySub { color: #64748B; font-size: 13px; }
-#emptySteps { color: #94A3B8; font-size: 12px; }
-"""
-
-# Nebula: honor the cross-platform base font instead of hardcoding Segoe UI
-# (macOS/Linux fell back arbitrarily; this routes both themes through
-# BASE_FONT_FAMILY resolved at startup).
-_NEBULA_FAM = f"'{BASE_FONT_FAMILY}', 'Inter', sans-serif"
-DARK_STYLESHEET = DARK_STYLESHEET.replace("'Segoe UI', 'Inter', sans-serif", _NEBULA_FAM)
-LIGHT_STYLESHEET = LIGHT_STYLESHEET.replace("'Segoe UI', 'Inter', sans-serif", _NEBULA_FAM)
-
-def _remap_css(css: str, mapping: dict) -> str:
-    # Single-pass, case-insensitive token replacement. Keys are sorted longest-
-    # first so each token in the CSS is matched and replaced exactly once —
-    # sequential iteration would allow text introduced by an earlier replacement
-    # to match a later key (cascade corruption).
-    if not mapping:
-        return css
-    lookup = {k.lower(): v for k, v in mapping.items()}
-    pattern = re.compile(
-        "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)),
-        re.IGNORECASE
-    )
-    return pattern.sub(lambda m: lookup[m.group(0).lower()], css)
-
-# ─── Color Accent Mapping Dictionaries ──────────────────────────────────────
-
-# Dark mode accent maps (remap DARK_STYLESHEET base violet & cyan tokens)
-_DARK_DEEP_SPACE_MAP = {
-    '#8b5cf6': '#22d3ee', '#a78bfa': '#67e8f9', '#c4b5fd': '#a5f3fc',
-    '#6366f1': '#0891b2', '#6d28d9': '#0e7490', '#4f46e5': '#0e7490',
-    '#7c3aed': '#06b6d4', '#4338ca': '#155e75', '#3730a3': '#164e63',
-    '#07060f': '#020617', '#0b0918': '#050b1a', '#1e1a3a': '#13233f',
-    '#1e1b4b': '#0b1b33', '#0f0d20': '#050d1c', '#6e6a8c': '#5c6f8c',
-    '139, 92, 246': '34, 211, 238', '167, 139, 250': '103, 232, 249',
-    '99, 102, 241': '8, 145, 178', '124, 58, 237': '6, 182, 212',
-    '21, 18, 43': '8, 20, 40', '16, 13, 34': '6, 14, 30',
-    '34, 30, 68': '12, 26, 48', '42, 37, 84': '16, 34, 60',
-    '30, 27, 75': '8, 18, 36', '15, 12, 41': '5, 12, 26',
-    '45, 40, 90': '12, 24, 46',
-}
-
-_DARK_ORANGE_MAP = {
-    '#8b5cf6': '#f59e0b', '#a78bfa': '#fbbf24', '#c4b5fd': '#fde68a',
-    '#6366f1': '#d97706', '#6d28d9': '#b45309', '#4f46e5': '#b45309',
-    '#7c3aed': '#d97706', '#4338ca': '#92400e', '#3730a3': '#78350f',
-    '#22d3ee': '#fb923c',
-    '139, 92, 246': '245, 158, 11', '167, 139, 250': '251, 191, 36',
-    '99, 102, 241': '217, 119, 6', '124, 58, 237': '217, 119, 6',
-    '34, 211, 238': '251, 146, 60',
-}
-
-_DARK_RED_MAP = {
-    '#8b5cf6': '#ef4444', '#a78bfa': '#f87171', '#c4b5fd': '#fecaca',
-    '#6366f1': '#dc2626', '#6d28d9': '#b91c1c', '#4f46e5': '#b91c1c',
-    '#7c3aed': '#dc2626', '#4338ca': '#991b1b', '#3730a3': '#7f1d1d',
-    '#22d3ee': '#f43f5e',
-    '139, 92, 246': '239, 68, 68', '167, 139, 250': '248, 113, 113',
-    '99, 102, 241': '220, 38, 38', '124, 58, 237': '220, 38, 38',
-    '34, 211, 238': '244, 63, 94',
-}
-
-_DARK_BLUE_MAP = {
-    '#8b5cf6': '#3b82f6', '#a78bfa': '#60a5fa', '#c4b5fd': '#bfdbfe',
-    '#6366f1': '#2563eb', '#6d28d9': '#1d4ed8', '#4f46e5': '#1d4ed8',
-    '#7c3aed': '#2563eb', '#4338ca': '#1e40af', '#3730a3': '#1e3a8a',
-    '#22d3ee': '#38bdf8',
-    '139, 92, 246': '59, 130, 246', '167, 139, 250': '96, 165, 250',
-    '99, 102, 241': '37, 99, 235', '124, 58, 237': '37, 99, 235',
-    '34, 211, 238': '56, 189, 248',
-}
-
-_DARK_EMERALD_MAP = {
-    '#8b5cf6': '#10b981', '#a78bfa': '#34d399', '#c4b5fd': '#a7f3d0',
-    '#6366f1': '#059669', '#6d28d9': '#047857', '#4f46e5': '#047857',
-    '#7c3aed': '#059669', '#4338ca': '#065f46', '#3730a3': '#064e3b',
-    '#22d3ee': '#2dd4bf', '#6e6a8c': '#6b8a7c',
-    '#07060f': '#03110d', '#0b0918': '#061511', '#1e1a3a': '#14332a',
-    '#1e1b4b': '#0c2119', '#0f0d20': '#06130e',
-    '139, 92, 246': '16, 185, 129', '167, 139, 250': '52, 211, 153',
-    '99, 102, 241': '5, 150, 105', '124, 58, 237': '5, 150, 105',
-    '34, 211, 238': '45, 212, 191',
-    '21, 18, 43': '6, 24, 20', '16, 13, 34': '5, 18, 15',
-    '34, 30, 68': '10, 30, 25', '42, 37, 84': '12, 36, 30',
-    '30, 27, 75': '6, 22, 18', '15, 12, 41': '4, 15, 12',
-    '45, 40, 90': '10, 28, 23',
-}
-
-# Light mode accent maps (remap LIGHT_STYLESHEET base indigo tokens)
-_LIGHT_DEEP_SPACE_MAP = {
-    '#6366f1': '#0891b2', '#4f46e5': '#0e7490', '#4338ca': '#155e75', '#3730a3': '#164e63',
-    '#7e22ce': '#0e7490', '#6b21a8': '#155e75', '#0891b2': '#0891b2',
-    '#ede9fe': '#e0f2fe', '#e0e7ff': '#ccfbf1', '#c7d2fe': '#a5f3fc',
-    '#e9d5ff': '#a5f3fc', '#f3e8ff': '#e0f2fe', '#d8b4fe': '#67e8f9',
-    '99, 102, 241': '8, 145, 178', '2, 132, 199': '8, 145, 178',
-}
-
-_LIGHT_ORANGE_MAP = {
-    '#6366f1': '#d97706', '#4f46e5': '#b45309', '#4338ca': '#92400e', '#3730a3': '#78350f',
-    '#7e22ce': '#b45309', '#6b21a8': '#92400e', '#0891b2': '#ea580c',
-    '#ede9fe': '#fef3c7', '#e0e7ff': '#ffedd5', '#c7d2fe': '#fed7aa',
-    '#e9d5ff': '#fed7aa', '#f3e8ff': '#fef3c7', '#d8b4fe': '#fcd34d',
-    '99, 102, 241': '217, 119, 6', '2, 132, 199': '234, 88, 12',
-}
-
-_LIGHT_RED_MAP = {
-    '#6366f1': '#dc2626', '#4f46e5': '#b91c1c', '#4338ca': '#991b1b', '#3730a3': '#7f1d1d',
-    '#7e22ce': '#b91c1c', '#6b21a8': '#991b1b', '#0891b2': '#e11d48',
-    '#ede9fe': '#ffe4e6', '#e0e7ff': '#fee2e2', '#c7d2fe': '#fecaca',
-    '#e9d5ff': '#fecaca', '#f3e8ff': '#ffe4e6', '#d8b4fe': '#fda4af',
-    '99, 102, 241': '220, 38, 38', '2, 132, 199': '225, 29, 72',
-}
-
-_LIGHT_BLUE_MAP = {
-    '#6366f1': '#2563eb', '#4f46e5': '#1d4ed8', '#4338ca': '#1e40af', '#3730a3': '#1e3a8a',
-    '#7e22ce': '#1d4ed8', '#6b21a8': '#1e40af', '#0891b2': '#0284c7',
-    '#ede9fe': '#e0f2fe', '#e0e7ff': '#dbeafe', '#c7d2fe': '#bfdbfe',
-    '#e9d5ff': '#bfdbfe', '#f3e8ff': '#e0f2fe', '#d8b4fe': '#93c5fd',
-    '99, 102, 241': '37, 99, 235', '2, 132, 199': '2, 132, 199',
-}
-
-_LIGHT_EMERALD_MAP = {
-    '#6366f1': '#059669', '#4f46e5': '#047857', '#4338ca': '#065f46', '#3730a3': '#064e3b',
-    '#7e22ce': '#047857', '#6b21a8': '#065f46', '#0891b2': '#0d9488',
-    '#ede9fe': '#ecfdf5', '#e0e7ff': '#d1fae5', '#c7d2fe': '#a7f3d0',
-    '#e9d5ff': '#a7f3d0', '#f3e8ff': '#ecfdf5', '#d8b4fe': '#6ee7b7',
-    '99, 102, 241': '5, 150, 105', '2, 132, 199': '13, 148, 136',
-}
 
 def _theme_palette(spec: dict) -> QPalette:
     """Build a QPalette from a role-name → hex dict."""
@@ -2797,133 +2244,34 @@ def _theme_palette(spec: dict) -> QPalette:
         'text': QPalette.ColorRole.Text, 'button': QPalette.ColorRole.Button,
         'button_text': QPalette.ColorRole.ButtonText, 'bright': QPalette.ColorRole.BrightText,
         'highlight': QPalette.ColorRole.Highlight, 'highlight_text': QPalette.ColorRole.HighlightedText,
-        'link': QPalette.ColorRole.Link,
+        'link': QPalette.ColorRole.Link, 'placeholder': QPalette.ColorRole.PlaceholderText,
+        'mid': QPalette.ColorRole.Mid, 'midlight': QPalette.ColorRole.Midlight,
+        'dark': QPalette.ColorRole.Dark, 'light': QPalette.ColorRole.Light,
     }
     pal = QPalette()
     for key, role in roles.items():
         if key in spec:
             pal.setColor(role, QColor(spec[key]))
+    if 'disabled_text' in spec:
+        for role in (QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText, QPalette.ColorRole.WindowText):
+            pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(spec['disabled_text']))
     return pal
 
-THEME_BASES = {
-    'dark': {
-        'dark': True,
-        'css': DARK_STYLESHEET,
-        'palette': {
-            'window': '#07060F', 'window_text': '#ECECF4', 'base': '#07060F',
-            'alt': '#15122B', 'tip_base': '#15122B', 'tip_text': '#ECECF4',
-            'text': '#ECECF4', 'button': '#15122B', 'button_text': '#ECECF4',
-            'bright': '#a78bfa', 'highlight': '#6366f1',
-            'highlight_text': '#ffffff', 'link': '#22D3EE'
-        }
-    },
-    'light': {
-        'dark': False,
-        'css': LIGHT_STYLESHEET,
-        'palette': {
-            'window': '#f8fafc', 'window_text': '#0f172a', 'base': '#ffffff',
-            'alt': '#f1f5f9', 'tip_base': '#ffffff', 'tip_text': '#0f172a',
-            'text': '#0f172a', 'button': '#ffffff', 'button_text': '#0f172a',
-            'bright': '#dc2626', 'highlight': '#6366f1',
-            'highlight_text': '#ffffff', 'link': '#2563eb'
-        }
-    }
-}
-
+# Public theme constants are retained for existing integrations.
 ACCENTS = {
-    "Deep Space": {
-        'dark': {
-            'accent': '#22D3EE', 'accent2': '#818CF8',
-            'icon_dark': '#67e8f9', 'icon_light': '#0891b2',
-            'remap': _DARK_DEEP_SPACE_MAP,
-            'palette_highlight': '#0891B2', 'palette_bright': '#67E8F9',
-        },
-        'light': {
-            'accent': '#0891B2', 'accent2': '#0284C7',
-            'icon_dark': '#67e8f9', 'icon_light': '#0891b2',
-            'remap': _LIGHT_DEEP_SPACE_MAP,
-            'palette_highlight': '#0891B2', 'palette_bright': '#0891B2',
-        }
-    },
-    "Orange": {
-        'dark': {
-            'accent': '#F59E0B', 'accent2': '#FB923C',
-            'icon_dark': '#FBBF24', 'icon_light': '#D97706',
-            'remap': _DARK_ORANGE_MAP,
-            'palette_highlight': '#D97706', 'palette_bright': '#FBBF24',
-        },
-        'light': {
-            'accent': '#D97706', 'accent2': '#EA580C',
-            'icon_dark': '#FBBF24', 'icon_light': '#D97706',
-            'remap': _LIGHT_ORANGE_MAP,
-            'palette_highlight': '#D97706', 'palette_bright': '#D97706',
-        }
-    },
-    "Red": {
-        'dark': {
-            'accent': '#EF4444', 'accent2': '#F43F5E',
-            'icon_dark': '#F87171', 'icon_light': '#DC2626',
-            'remap': _DARK_RED_MAP,
-            'palette_highlight': '#DC2626', 'palette_bright': '#F87171',
-        },
-        'light': {
-            'accent': '#DC2626', 'accent2': '#E11D48',
-            'icon_dark': '#F87171', 'icon_light': '#DC2626',
-            'remap': _LIGHT_RED_MAP,
-            'palette_highlight': '#DC2626', 'palette_bright': '#DC2626',
-        }
-    },
-    "Blue": {
-        'dark': {
-            'accent': '#3B82F6', 'accent2': '#38BDF8',
-            'icon_dark': '#60A5FA', 'icon_light': '#2563EB',
-            'remap': _DARK_BLUE_MAP,
-            'palette_highlight': '#2563EB', 'palette_bright': '#60A5FA',
-        },
-        'light': {
-            'accent': '#2563EB', 'accent2': '#0284C7',
-            'icon_dark': '#60A5FA', 'icon_light': '#2563EB',
-            'remap': _LIGHT_BLUE_MAP,
-            'palette_highlight': '#2563EB', 'palette_bright': '#2563EB',
-        }
-    },
-    "Violet": {
-        'dark': {
-            'accent': Nebula.ACCENT, 'accent2': Nebula.ACCENT2,
-            'icon_dark': '#a78bfa', 'icon_light': '#6366f1',
-            'remap': {},
-            'palette_highlight': '#6366f1', 'palette_bright': '#a78bfa',
-        },
-        'light': {
-            'accent': Nebula.ACCENT_L, 'accent2': Nebula.ACCENT2_L,
-            'icon_dark': '#a78bfa', 'icon_light': '#6366f1',
-            'remap': {},
-            'palette_highlight': '#6366f1', 'palette_bright': '#6366f1',
-        }
-    },
-    "Emerald": {
-        'dark': {
-            'accent': '#10B981', 'accent2': '#2DD4BF',
-            'icon_dark': '#34D399', 'icon_light': '#059669',
-            'remap': _DARK_EMERALD_MAP,
-            'palette_highlight': '#059669', 'palette_bright': '#34D399',
-        },
-        'light': {
-            'accent': '#059669', 'accent2': '#0D9488',
-            'icon_dark': '#34D399', 'icon_light': '#059669',
-            'remap': _LIGHT_EMERALD_MAP,
-            'palette_highlight': '#059669', 'palette_bright': '#059669',
-        }
-    },
+    name: {mode: studio_theme.colors(mode == "dark", name) for mode in ("dark", "light")}
+    for name in studio_theme.ACCENT_COLORS
 }
+DARK_STYLESHEET = studio_theme.stylesheet(ACCENTS["Deep Space"]["dark"], BASE_FONT_FAMILY)
+LIGHT_STYLESHEET = studio_theme.stylesheet(ACCENTS["Deep Space"]["light"], BASE_FONT_FAMILY)
 
 # Legacy alias dictionary for backwards compatibility
 THEMES = {
-    "Dark Mode": {'dark': True, 'accent': ACCENTS['Deep Space']['dark']['accent'], 'accent2': ACCENTS['Deep Space']['dark']['accent2']},
-    "Light Mode": {'dark': False, 'accent': ACCENTS['Deep Space']['light']['accent'], 'accent2': ACCENTS['Deep Space']['light']['accent2']},
-    "Deep Space": {'dark': True, 'accent': ACCENTS['Deep Space']['dark']['accent'], 'accent2': ACCENTS['Deep Space']['dark']['accent2']},
-    "Aurora": {'dark': True, 'accent': ACCENTS['Emerald']['dark']['accent'], 'accent2': ACCENTS['Emerald']['dark']['accent2']},
-    "Glass Morph": {'dark': False, 'accent': ACCENTS['Deep Space']['light']['accent'], 'accent2': ACCENTS['Deep Space']['light']['accent2']},
+    "Dark Mode": {'dark': True, 'accent': ACCENTS['Deep Space']['dark']['accent'], 'accent2': ACCENTS['Deep Space']['dark']['accent']},
+    "Light Mode": {'dark': False, 'accent': ACCENTS['Deep Space']['light']['accent'], 'accent2': ACCENTS['Deep Space']['light']['accent']},
+    "Deep Space": {'dark': True, 'accent': ACCENTS['Deep Space']['dark']['accent'], 'accent2': ACCENTS['Deep Space']['dark']['accent']},
+    "Aurora": {'dark': True, 'accent': ACCENTS['Emerald']['dark']['accent'], 'accent2': ACCENTS['Emerald']['dark']['accent']},
+    "Glass Morph": {'dark': False, 'accent': ACCENTS['Deep Space']['light']['accent'], 'accent2': ACCENTS['Deep Space']['light']['accent']},
 }
 
 def scale_stylesheet(css: str, scale: float) -> str:
@@ -2991,35 +2339,26 @@ class ThemeManager:
         if accent_choice not in ACCENTS:
             accent_choice = 'Deep Space'
 
-        base = THEME_BASES[family]
         accent_data = ACCENTS[accent_choice][family]
-        is_dark = base['dark']
+        is_dark = family == 'dark'
 
         window.current_theme = 'dark' if is_dark else 'light'
         window.current_theme_mode = mode_name
         window.current_accent = accent_choice
         window.current_theme_name = f"{'Dark' if is_dark else 'Light'} ({accent_choice})"
         window.theme_accent = accent_data['accent']
-        window.theme_accent2 = accent_data['accent2']
+        window.theme_accent2 = accent_data['accent']
 
         # 3. Generate stylesheet
-        css = base['css']
-        if accent_data.get('remap'):
-            css = _remap_css(css, accent_data['remap'])
-
+        css = studio_theme.stylesheet(accent_data, BASE_FONT_FAMILY)
         scale = ui_scale if ui_scale is not None else float(getattr(window, 'ui_scale', 1.0) or 1.0)
         app.setStyleSheet(scale_stylesheet(css, scale))
         base_pt = max(7, int(round(10 * scale)))
         app.setFont(QFont(BASE_FONT_FAMILY, base_pt))
 
         # 4. Set Palette
-        pal_spec = dict(base['palette'])
-        pal_spec['highlight'] = accent_data['palette_highlight']
-        pal_spec['bright'] = accent_data['palette_bright']
-        app.setPalette(_theme_palette(pal_spec))
-
-        # 5. Set vector icon color override
-        set_icon_accent(accent_data['icon_dark'] if is_dark else accent_data['icon_light'])
+        app.setPalette(_theme_palette(studio_theme.palette_roles(accent_data)))
+        set_icon_accent(accent_data["muted"])
 
         # 6. Regenerate Vector Icons dynamically
         if hasattr(window, 'btn_nav_videos') and window.btn_nav_videos:
@@ -3073,7 +2412,7 @@ class ThemeManager:
             if hasattr(tab, 'btn_delete') and tab.btn_delete:
                 tab.btn_delete.setIcon(get_vector_icon('delete', is_dark))
             if hasattr(tab, 'btn_process') and tab.btn_process:
-                tab.btn_process.setIcon(get_vector_icon('process', is_dark))
+                tab.btn_process.setIcon(get_vector_icon('process', is_dark, accent_data['on_action']))
             if hasattr(tab, 'btn_watch') and tab.btn_watch:
                 tab.btn_watch.setIcon(get_vector_icon('watch', is_dark))
             if hasattr(tab, 'btn_toggle_stats') and tab.btn_toggle_stats:
@@ -3120,65 +2459,13 @@ class ThemeManager:
                 btn = getattr(window, btn_attr)
                 if btn: btn.setIcon(get_vector_icon(icon_name, is_dark))
         
-        ThemeManager._update_inline_styles(window, is_dark, accent_data)
+        for nav_item in getattr(window, 'smart_folder_nav_items', {}).values():
+            nav_item.update_theme(is_dark)
         if hasattr(window, 'hover_overlay') and window.hover_overlay:
             window.hover_overlay.update_theme()
         
         window.ensurePolished()
 
-    @staticmethod
-    def _update_inline_styles(window, is_dark, accent_data=None):
-        base_grid = """
-            QListWidget { background: rgba(15, 12, 41, 0.5); border: 1px solid rgba(167, 139, 250, 0.15); border-radius: 12px; padding: 12px; color: #e0e0e0; }
-            QListWidget::item { background: rgba(30, 27, 75, 0.4); border: 1px solid rgba(167, 139, 250, 0.1); border-radius: 8px; padding: 8px; margin: 4px; }
-            QListWidget::item:hover { background: rgba(99, 102, 241, 0.15); border: 1px solid rgba(99, 102, 241, 0.3); }
-            QListWidget::item:selected { background: rgba(99, 102, 241, 0.35); border: 1px solid rgba(99, 102, 241, 0.6); color: #ffffff; }
-        """ if is_dark else """
-            QListWidget { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px; color: #0f172a; }
-            QListWidget::item { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; margin: 4px; }
-            QListWidget::item:hover { background: #f1f5f9; border: 1px solid #cbd5e1; }
-            QListWidget::item:selected { background: #e0e7ff; border: 1px solid #c7d2fe; color: #0f172a; }
-        """
-        
-        base_menu = """
-            QMenu { background-color: #1e1b4b; color: #e0e0e0; border: 1px solid rgba(99, 102, 241, 0.4); border-radius: 8px; padding: 4px; }
-            QMenu::item { padding: 6px 20px; border-radius: 4px; }
-            QMenu::item:selected { background-color: rgba(99, 102, 241, 0.4); color: #ffffff; }
-        """ if is_dark else """
-            QMenu { background-color: #ffffff; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 8px; padding: 4px; }
-            QMenu::item { padding: 6px 20px; border-radius: 4px; }
-            QMenu::item:selected { background-color: #e0e7ff; color: #0f172a; }
-        """
-
-        remap = accent_data.get('remap', {}) if accent_data else {}
-        grid_style = _remap_css(base_grid, remap) if remap else base_grid
-        menu_style = _remap_css(base_menu, remap) if remap else base_menu
-
-        tabs = [getattr(window, t, None) for t in ('video_tab', 'image_tab', 'audio_tab', 'pdf_tab')]
-        tabs = [t for t in tabs if t is not None] + list(getattr(window, 'smart_folder_tabs', {}).values())
-        for tab in tabs:
-            if hasattr(tab, 'grid_view'): tab.grid_view.setStyleSheet(grid_style)
-            if hasattr(tab, 'dupe_menu'): tab.dupe_menu.setStyleSheet(menu_style)
-            if hasattr(tab, 'header_menu'): tab.header_menu.setStyleSheet(menu_style)
-            if hasattr(tab, 'empty_state') and tab.empty_state:
-                tab.empty_state.update_theme(is_dark)
-            if hasattr(tab, 'btn_process') and tab.btn_process:
-                apply_glow(tab.btn_process, getattr(window, 'theme_accent', None) or Nebula.ACCENT, 20, 100)
-            if hasattr(tab, 'btn_watch') and tab.btn_watch:
-                if getattr(tab, '_watch_enabled', False):
-                    apply_glow(tab.btn_watch, getattr(window, 'theme_accent2', None) or Nebula.ACCENT2, 16, 140)
-                else:
-                    apply_glow(tab.btn_watch, None)
-            if hasattr(tab, 'table'):
-                for row in range(tab.table.rowCount()):
-                    rating_widget = tab.table.cellWidget(row, tab.COL_RATING)
-                    if isinstance(rating_widget, QComboBox):
-                        tab._style_rating_combo(rating_widget, rating_widget.currentText())
-                if hasattr(tab, '_update_row_colors'):
-                    tab._update_row_colors()
-            
-        for nav_item in getattr(window, 'smart_folder_nav_items', {}).values():
-            nav_item.update_theme(is_dark)
 
 def sniff_media_type_from_file(filepath: str) -> str | None:
     """Inspect magic bytes to determine media type for extensionless files."""
@@ -3773,143 +3060,35 @@ class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("About MediaFlow")
-        self.setMinimumSize(600, 500)
-        self._build_ui()
-
-    def _build_ui(self):
-        is_dark = getattr(self.parent(), 'current_theme', 'dark') == 'dark' if self.parent() else True
-        body_color = "#e0e0e0" if is_dark else "#0f172a"
-        box_text_color = "#e5e7eb" if is_dark else "#334155"
-
+        self.resize(510, 350)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(24, 24, 24, 20)
         layout.setSpacing(16)
-        
-        # Logo + Title Header
+
+        title = QLabel("MediaFlow")
+        title.setStyleSheet("font-size: 26px; font-weight: 600;")
+        version = QLabel(f"Version {__version__}")
         header = QHBoxLayout()
-        logo_label = QLabel()
-        logo_pixmap = QPixmap(get_resource_path("logo.png"))
-        if not logo_pixmap.isNull():
-            logo_label.setPixmap(logo_pixmap.scaled(54, 54, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        header.addWidget(logo_label)
-        
-        title_vbox = QVBoxLayout()
-        title_vbox.setSpacing(2)
-        app_title = QLabel("MediaFlow")
-        app_title.setStyleSheet("font-size: 22px; font-weight: 800; color: #a78bfa; letter-spacing: 0.5px;")
-        meta_color = '#9ca3af' if is_dark else '#64748b'
-        app_sub = QLabel(f"Version {globals().get('__version__', '2.4.0')}  •  High-Performance Media Asset Organizer")
-        app_sub.setStyleSheet(f"font-size: 12px; color: {meta_color}; font-weight: 500;")
-        title_vbox.addWidget(app_title)
-        title_vbox.addWidget(app_sub)
-        header.addLayout(title_vbox)
+        header.addWidget(title)
         header.addStretch()
+        header.addWidget(version)
         layout.addLayout(header)
-        
-        # Scroll area for the rich info sections
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("background: transparent;")
-        
-        content = QWidget()
-        content.setStyleSheet("background: transparent;")
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 8, 0)
-        content_layout.setSpacing(14)
-        
-        # About text block
-        about_lbl = QLabel(
-            "<b>MediaFlow</b> is a premium desktop utility designed to organize and rename your video, "
-            "image, and audio libraries using dynamic, custom-defined naming templates. It provides "
-            "real-time previews, instant directory scanning with an optimized metadata cache, "
-            "a native player, and advanced multithreaded operations."
-        )
-        about_lbl.setWordWrap(True)
-        about_lbl.setStyleSheet(f"font-size: 13px; line-height: 1.5; color: {body_color};")
-        content_layout.addWidget(about_lbl)
-        
-        # Divider line
-        divider = QFrame()
-        divider.setFrameShape(QFrame.Shape.HLine)
-        divider.setFrameShadow(QFrame.Shadow.Sunken)
-        divider.setStyleSheet("background-color: rgba(167, 139, 250, 0.15); height: 1px; border: none;")
-        content_layout.addWidget(divider)
-        
-        # Media Decoding Warning Box
-        codec_group = QGroupBox("Media Decoding & Codec Support Warning")
-        codec_group.setStyleSheet(
-            "QGroupBox { background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.25); "
-            "border-radius: 8px; font-weight: 700; color: #f87171; padding: 12px; margin-top: 10px; }"
-        )
-        codec_layout = QVBoxLayout(codec_group)
-        codec_layout.setSpacing(8)
-        
-        explanation_lbl = QLabel(
-            "MediaFlow uses the native PyQt6 QMediaPlayer which relies on the OS's system media backend "
-            "(Windows Media Foundation / WMF) to decode files.<br><br>"
-            "If a video is compressed with a codec that is not natively supported or licensed on your Windows machine by default "
-            "(such as HEVC/H.265, VP9, or AV1), the Windows media pipeline can decode the audio track but cannot decode "
-            "the video stream, resulting in a <b>black screen with audio playing</b>."
-        )
-        explanation_lbl.setWordWrap(True)
-        explanation_lbl.setStyleSheet(f"font-size: 12.5px; line-height: 1.4; color: {box_text_color}; font-weight: normal;")
-        codec_layout.addWidget(explanation_lbl)
-        
-        resolution_lbl = QLabel(
-            "<b>How to resolve this:</b><br><br>"
-            "1. <b>Install Codecs:</b> Install a free codec pack (like the K-Lite Codec Pack) or the official HEVC Video Extensions "
-            "from the Microsoft Store. This will register the video decoder on your system, allowing QMediaPlayer to play them natively.<br><br>"
-            "2. <b>Change Default Player in Settings:</b> In MediaFlow settings under 'Default Applications', click Browse next to "
-            "Video Player to use a powerful player like VLC or MPC-HC as your default player instead of the native system player. "
-            "These players package their own codecs and can decode all formats out-of-the-box."
-        )
-        resolution_lbl.setWordWrap(True)
-        resolution_lbl.setStyleSheet(f"font-size: 12.5px; line-height: 1.4; color: {box_text_color}; font-weight: normal;")
-        codec_layout.addWidget(resolution_lbl)
-        
-        content_layout.addWidget(codec_group)
-        
-        # FFprobe Metadata Configuration Box
-        ff_group = QGroupBox("Deep Metadata & FFprobe Requirement")
-        ff_group.setStyleSheet(
-            "QGroupBox { background: rgba(167, 139, 250, 0.05); border: 1px solid rgba(167, 139, 250, 0.2); "
-            "border-radius: 8px; font-weight: 700; color: #a78bfa; padding: 12px; margin-top: 10px; }"
-        )
-        ff_layout = QVBoxLayout(ff_group)
-        ff_layout.setSpacing(8)
-        
-        ff_explanation_lbl = QLabel(
-            "To view advanced, deep metadata details for files (such as codecs, audio tracks, bitrates, format specifications, "
-            "and subtitle streams) using the <b>Detailed Info</b> right-click option, <b>FFprobe</b> (part of the FFmpeg suite) "
-            "must be installed on your system."
-        )
-        ff_explanation_lbl.setWordWrap(True)
-        ff_explanation_lbl.setStyleSheet(f"font-size: 12.5px; line-height: 1.4; color: {box_text_color}; font-weight: normal;")
-        ff_layout.addWidget(ff_explanation_lbl)
-        
-        ff_config_lbl = QLabel(
-            "<b>How to install and configure FFprobe:</b><br><br>"
-            "1. <b>Download FFmpeg/FFprobe:</b> Download the FFmpeg package from the official website (ffmpeg.org) or install it via your package manager (e.g. run <code>winget install Gnu.FFmpeg</code> in Windows Terminal).<br><br>"
-            "2. <b>Add to System PATH:</b> Extract the files and add the bin folder to your Windows System Environment Variables (PATH) to let MediaFlow detect it automatically.<br><br>"
-            "3. <b>Configure Custom Path in Settings:</b> Alternatively, open MediaFlow settings, scroll to the 'Deep Metadata (FFprobe)' section, and click Browse to select your <code>ffprobe.exe</code> binary manually."
-        )
-        ff_config_lbl.setWordWrap(True)
-        ff_config_lbl.setStyleSheet(f"font-size: 12.5px; line-height: 1.4; color: {box_text_color}; font-weight: normal;")
-        ff_layout.addWidget(ff_config_lbl)
-        
-        content_layout.addWidget(ff_group)
-        content_layout.addStretch()
-        
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-        
-        # Close Button
-        btn_close = QPushButton("Close")
-        btn_close.setObjectName("btnCommon")
-        btn_close.setFixedHeight(36)
-        btn_close.clicked.connect(self.accept)
-        layout.addWidget(btn_close)
+
+        for heading, content in (
+            ("Playback", "If you hear audio but see a blank video, choose an external video player in Settings under Default Applications, or install a compatible decoder."),
+            ("Media information", "For codec, stream, and bitrate details, install FFmpeg and add its bin folder to your PATH, or choose ffprobe.exe in Settings."),
+        ):
+            group = QGroupBox(heading)
+            body = QVBoxLayout(group)
+            paragraph = QLabel(content)
+            paragraph.setWordWrap(True)
+            body.addWidget(paragraph)
+            layout.addWidget(group)
+        layout.addStretch()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.accept)
+        layout.addWidget(buttons)
 
 
 class ConfigureOpenWithDialog(QDialog):
@@ -4296,55 +3475,36 @@ class TrimRangeSlider(QWidget):
         track_y = h // 2 - 4
         track_h = 8
 
-        main_win = self.window()
-        is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
-        accent = getattr(main_win, 'theme_accent', None) or (Nebula.ACCENT if is_dark else Nebula.ACCENT_L)
-        accent2 = getattr(main_win, 'theme_accent2', None) or (Nebula.ACCENT2 if is_dark else Nebula.ACCENT2_L)
-
-        # Background track
+        palette = self.palette()
+        accent = palette.highlight().color()
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#1e1b4b") if is_dark else QColor("#e2e8f0"))
-        painter.drawRoundedRect(16, track_y, w - 32, track_h, 4, 4)
+        painter.setBrush(palette.alternateBase())
+        painter.drawRect(16, track_y - 8, w - 32, track_h + 16)
 
-        # Highlighted selected range
+        # Sparse timing marks remain visible above and below the selected interval.
+        painter.setPen(QPen(palette.mid().color(), 1))
+        for tick in range(21):
+            x = 16 + round((w - 32) * tick / 20)
+            length = 5 if tick % 5 == 0 else 2
+            painter.drawLine(x, track_y - 7, x, track_y - 7 + length)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(palette.mid())
+        painter.drawRect(16, track_y, w - 32, track_h)
+
         in_x = self._val_to_x(self._in_pos)
         out_x = self._val_to_x(self._out_pos)
-        if out_x > in_x:
-            grad = QLinearGradient(in_x, 0, out_x, 0)
-            grad.setColorAt(0, QColor(accent))
-            grad.setColorAt(1, QColor(accent2))
-            painter.setBrush(grad)
-            painter.drawRoundedRect(in_x, track_y, out_x - in_x, track_h, 4, 4)
+        painter.setBrush(accent)
+        painter.drawRect(in_x, track_y, out_x - in_x, track_h)
+        for x, direction in ((in_x, -1), (out_x, 1)):
+            painter.drawRoundedRect(min(x, x + direction * 9), track_y - 6, 9, track_h + 12, 2, 2)
+            grip = x + direction * 5
+            painter.setPen(QPen(palette.highlightedText().color(), 1))
+            painter.drawLine(grip, track_y, grip, track_y + track_h)
+            painter.setPen(Qt.PenStyle.NoPen)
 
-        # Current playback position marker
         cur_x = self._val_to_x(self._cur_pos)
-        painter.setPen(QPen(QColor("#fbbf24" if is_dark else "#d97706"), 2))
+        painter.setPen(QPen(palette.windowText().color(), 2))
         painter.drawLine(cur_x, 4, cur_x, h - 4)
-
-        # IN handle (Left flag/knob)
-        handle_border = QColor("#ffffff" if is_dark else "#0f172a")
-        painter.setPen(QPen(handle_border, 1.5))
-        painter.setBrush(QColor(accent2))
-        in_poly = QPolygon([
-            QPoint(in_x - 10, h // 2 - 12),
-            QPoint(in_x, h // 2 - 12),
-            QPoint(in_x, h // 2 + 12),
-            QPoint(in_x - 10, h // 2 + 12),
-            QPoint(in_x - 5, h // 2)
-        ])
-        painter.drawPolygon(in_poly)
-
-        # OUT handle (Right flag/knob)
-        painter.setPen(QPen(handle_border, 1.5))
-        painter.setBrush(QColor(accent))
-        out_poly = QPolygon([
-            QPoint(out_x, h // 2 - 12),
-            QPoint(out_x + 10, h // 2 - 12),
-            QPoint(out_x + 5, h // 2),
-            QPoint(out_x + 10, h // 2 + 12),
-            QPoint(out_x, h // 2 + 12)
-        ])
-        painter.drawPolygon(out_poly)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -4387,6 +3547,18 @@ class TrimRangeSlider(QWidget):
         self._dragging_handle = None
 
 
+def _sync_global_mute(output, window):
+    while window is not None and not hasattr(window, 'global_mute'):
+        window = window.parentWidget()
+    if window is None:
+        return
+    output.setMuted(window.global_mute)
+    button = getattr(output.parent(), 'btn_mute', None)
+    if button is not None:
+        is_dark = getattr(window, 'current_theme', 'dark') == 'dark'
+        button.setIcon(get_vector_icon('mute' if window.global_mute else 'unmute', is_dark))
+
+
 class TrimExportWorker(QThread):
     # NOTE: renamed from 'finished' — that name shadows QThread.finished with
     # an incompatible signature (fragile/undefined behavior in PyQt).
@@ -4419,6 +3591,9 @@ class TrimExportWorker(QThread):
 
     def run(self):
         ffmpeg_cmd = get_ffmpeg_command(self.custom_ffmpeg)
+        if self._cancelled:
+            self.trim_finished.emit(False, "", "Trim export was cancelled.")
+            return
         if not ffmpeg_cmd:
             self.trim_finished.emit(False, "", "FFmpeg executable not found. Please ensure FFmpeg is installed.")
             return
@@ -4447,7 +3622,6 @@ class TrimExportWorker(QThread):
                 "-i", src,
                 "-c", "copy",
                 "-avoid_negative_ts", "make_zero",
-                out_abs
             ]
         else:
             # Precise (default): fast input-side seek + veryfast re-encode —
@@ -4471,7 +3645,6 @@ class TrimExportWorker(QThread):
                 "-i", src,
                 *codec_args,
                 "-avoid_negative_ts", "make_zero",
-                out_abs
             ]
 
         startupinfo = None
@@ -4485,29 +3658,22 @@ class TrimExportWorker(QThread):
             # No fixed timeout: precise mode re-encodes, so long clips on slow
             # disks legitimately take more than 2 minutes — a hard 120s timeout
             # turned every large export into a deterministic "export failed".
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', startupinfo=startupinfo, creationflags=creationflags)
-            stdout, stderr = self._proc.communicate()
-            if self._cancelled:
-                if os.path.exists(self.output_path):
-                    try:
-                        os.remove(self.output_path)
-                    except OSError:
-                        pass
-                self.trim_finished.emit(False, "", "Trim export was cancelled.")
-                return
-            if self._proc.returncode == 0 and os.path.exists(self.output_path) and os.path.getsize(self.output_path) > 0:
-                self.trim_finished.emit(True, self.output_path, "")
-            else:
-                if os.path.exists(self.output_path):
-                    try:
-                        os.remove(self.output_path)
-                    except OSError:
-                        pass
-                err = stderr or "FFmpeg failed with unknown error."
-                self.trim_finished.emit(False, "", err)
+            with tempfile.TemporaryDirectory(prefix=".mediaflow-trim-", dir=out_dir) as staging:
+                candidate = os.path.join(staging, "clip" + out_ext)
+                self._proc = subprocess.Popen(cmd + [candidate], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', startupinfo=startupinfo, creationflags=creationflags)
+                if self._cancelled:
+                    self.cancel()
+                _, stderr = self._proc.communicate()
+                if self._cancelled:
+                    self.trim_finished.emit(False, "", "Trim export was cancelled.")
+                    return
+                if self._proc.returncode or not os.path.isfile(candidate) or not os.path.getsize(candidate):
+                    self.trim_finished.emit(False, "", stderr or "FFmpeg produced no output.")
+                    return
+                os.replace(candidate, out_abs)
+            self.trim_finished.emit(True, self.output_path, "")
         except Exception as e:
-            if not self._cancelled:
-                self.trim_finished.emit(False, "", str(e))
+            self.trim_finished.emit(False, "", "Trim export was cancelled." if self._cancelled else str(e))
         finally:
             self._proc = None
 
@@ -4535,7 +3701,7 @@ class QuickTrimDialog(QDialog):
         self.video_widget = DoubleClickVideoWidget(self)
         self.video_widget.setMinimumHeight(240)
         self.video_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.video_widget.setStyleSheet("background: #000000; border-radius: 8px;")
+        self.video_widget.setStyleSheet("background: #101214;")
         layout.addWidget(self.video_widget, 1)
 
         # Media player backend
@@ -4557,7 +3723,7 @@ class QuickTrimDialog(QDialog):
         controls_layout.addWidget(self.btn_play)
 
         self.time_label = QLabel("00:00.000 / 00:00.000")
-        self.time_label.setStyleSheet("font-family: monospace; font-size: 11px; color: #a78bfa;")
+        self.time_label.setFont(_mono_font(10))
         controls_layout.addWidget(self.time_label)
 
         controls_layout.addStretch()
@@ -4574,6 +3740,7 @@ class QuickTrimDialog(QDialog):
         self.btn_mute.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mute.clicked.connect(self._toggle_mute)
         controls_layout.addWidget(self.btn_mute)
+        _sync_global_mute(self.audio_output, self.parent_tab or parent)
 
         layout.addLayout(controls_layout)
 
@@ -4585,18 +3752,18 @@ class QuickTrimDialog(QDialog):
         layout.addWidget(self.range_slider)
 
         # IN / OUT point controls
-        points_group = QGroupBox("Trim Points")
+        points_group = QGroupBox("Clip range")
         points_layout = QGridLayout(points_group)
         points_layout.setContentsMargins(12, 12, 12, 12)
         points_layout.setSpacing(8)
 
         # Start (IN) row
-        lbl_in = QLabel("Start (IN):")
-        lbl_in.setStyleSheet("color: #38bdf8; font-weight: bold;")
+        lbl_in = QLabel("In point")
         points_layout.addWidget(lbl_in, 0, 0)
         
         self.in_edit = QLineEdit("00:00:00.000")
-        self.in_edit.setFixedWidth(110)
+        self.in_edit.setFont(_mono_font(10))
+        self.in_edit.setFixedWidth(118)
         self.in_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.in_edit.editingFinished.connect(self._on_in_text_edited)
         points_layout.addWidget(self.in_edit, 0, 1)
@@ -4619,12 +3786,12 @@ class QuickTrimDialog(QDialog):
         points_layout.addWidget(btn_set_in_cur, 0, 6)
 
         # End (OUT) row
-        lbl_out = QLabel("End (OUT):")
-        lbl_out.setStyleSheet("color: #ec4899; font-weight: bold;")
+        lbl_out = QLabel("Out point")
         points_layout.addWidget(lbl_out, 1, 0)
         
         self.out_edit = QLineEdit("00:00:00.000")
-        self.out_edit.setFixedWidth(110)
+        self.out_edit.setFont(_mono_font(10))
+        self.out_edit.setFixedWidth(118)
         self.out_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.out_edit.editingFinished.connect(self._on_out_text_edited)
         points_layout.addWidget(self.out_edit, 1, 1)
@@ -4648,7 +3815,7 @@ class QuickTrimDialog(QDialog):
 
         # Trimmed duration label
         self.trim_dur_label = QLabel("Clip Duration: 00:00.000")
-        self.trim_dur_label.setStyleSheet("font-weight: bold; color: #a78bfa; font-size: 12px;")
+        self.trim_dur_label.setFont(_mono_font(9, bold=True))
         points_layout.addWidget(self.trim_dur_label, 2, 0, 1, 7)
 
         layout.addWidget(points_group)
@@ -5084,7 +4251,7 @@ class SmartFolderNavItem(QWidget):
         layout.setSpacing(4)
         
         self.btn_nav = QPushButton(name)
-        self.btn_nav.setObjectName("navButtonSmart")
+        self.btn_nav.setObjectName("navButton")
         self.btn_nav.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_nav.setProperty("active", active)
         self.btn_nav.clicked.connect(lambda: self.clicked.emit(self.name))
@@ -5110,29 +4277,10 @@ class SmartFolderNavItem(QWidget):
         self.btn_nav.style().polish(self.btn_nav)
 
     def update_theme(self, is_dark):
-        w = self.window()
-        accent = getattr(w, 'theme_accent', None) or ('#a78bfa' if is_dark else '#4338ca')
-        accent2 = getattr(w, 'theme_accent2', None) or ('#7c3aed' if is_dark else '#6366f1')
-        if is_dark:
-            self.btn_nav.setStyleSheet(f"""
-                QPushButton {{ background: transparent; color: #9ca3af; text-align: left; padding: 10px 12px; font-size: 13px; font-weight: 600; border-radius: 6px; border: none; }}
-                QPushButton:hover {{ background: rgba(167, 139, 250, 0.1); color: #e0e0e0; }}
-                QPushButton[active="true"] {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {accent}, stop:1 {accent2}); color: #ffffff; }}
-            """)
-            self.btn_delete.setStyleSheet("""
-                QPushButton { background: transparent; color: #ef4444; font-size: 11px; font-weight: bold; border: none; border-radius: 10px; padding: 0; }
-                QPushButton:hover { background: rgba(239, 68, 68, 0.2); color: #f87171; }
-            """)
-        else:
-            self.btn_nav.setStyleSheet(f"""
-                QPushButton {{ background: transparent; color: #475569; text-align: left; padding: 10px 12px; font-size: 13px; font-weight: 600; border-radius: 6px; border: none; }}
-                QPushButton:hover {{ background: #f1f5f9; color: #0f172a; }}
-                QPushButton[active="true"] {{ background: #e0e7ff; color: {accent}; font-weight: bold; }}
-            """)
-            self.btn_delete.setStyleSheet("""
-                QPushButton { background: transparent; color: #dc2626; font-size: 11px; font-weight: bold; border: none; border-radius: 10px; padding: 0; }
-                QPushButton:hover { background: #fee2e2; color: #ef4444; }
-            """)
+        self.btn_delete.setStyleSheet("""
+            QPushButton { background: transparent; border: none; border-radius: 3px; padding: 0; }
+            QPushButton:hover { background: palette(alternate-base); }
+        """)
         self.btn_nav.setIcon(get_vector_icon('star', is_dark))
         self.btn_delete.setIcon(get_vector_icon('close', is_dark))
         for btn in (self.btn_nav, self.btn_delete):
@@ -5293,7 +4441,7 @@ class DetailedInfoDialog(QDialog):
         
         main_win = parent.window() if parent else self.window()
         is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
-        accent_color = "#a78bfa" if is_dark else "#4338ca"
+        accent_color = self.palette().link().color().name()
         text_color = "#e0e0e0" if is_dark else "#0f172a"
         sub_text_color = "#7c7c9a" if is_dark else "#64748b"
         
@@ -5308,7 +4456,7 @@ class DetailedInfoDialog(QDialog):
         layout.addWidget(path_label)
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("background: rgba(167, 139, 250, 0.3); border: none; height: 1px;")
+        sep.setObjectName("sidebarDivider")
         layout.addWidget(sep)
         if not get_ffprobe_command(custom_ffprobe_path):
             warning_banner = QFrame()
@@ -5579,25 +4727,10 @@ class HoverPreviewOverlay(QWidget):
         self.hide()
 
     def update_theme(self):
-        is_dark = getattr(self.parent_window, 'current_theme', 'dark') == 'dark'
-        if is_dark:
-            self.container.setStyleSheet("""
-                QFrame#hoverPreviewContainer {
-                    background: #0f0c29;
-                    border: 2px solid rgba(167, 139, 250, 0.6);
-                    border-radius: 12px;
-                }
-            """)
-            self.backdrop_color = QColor(0, 0, 0, 160)
-        else:
-            self.container.setStyleSheet("""
-                QFrame#hoverPreviewContainer {
-                    background: #ffffff;
-                    border: 2px solid rgba(99, 102, 241, 0.6);
-                    border-radius: 12px;
-                }
-            """)
-            self.backdrop_color = QColor(0, 0, 0, 100)
+        self.container.setStyleSheet(
+            "QFrame#hoverPreviewContainer { background: palette(base); border: 1px solid palette(mid); border-radius: 4px; }"
+        )
+        self.backdrop_color = QColor(0, 0, 0, 120)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -6090,10 +5223,6 @@ class NativeImagePlayerWindow(QMainWindow):
         self.display.setPixmap(self._orig_pixmap)
         layout.addWidget(self.display, 1)
 
-        if is_dark:
-            self.setStyleSheet("QMainWindow { background-color: #0b091a; }")
-        else:
-            self.setStyleSheet("QMainWindow { background-color: #f1f5f9; }")
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -6170,6 +5299,29 @@ class NativeImagePlayerWindow(QMainWindow):
             self.display.setPixmap(QPixmap())
         super().closeEvent(event)
 
+_TRANSPORT_STYLE = """
+    QWidget#transportDeck, QFrame#audioPlayerBar {
+        background: palette(window); border: none; border-top: 1px solid palette(mid);
+    }
+    QWidget#transportDeck QLabel, QFrame#audioPlayerBar QLabel { background: transparent; }
+    QPushButton {
+        background: transparent; border: 1px solid transparent; color: palette(window-text);
+        border-radius: 4px; font-size: 11px; padding: 0; min-height: 0;
+    }
+    QPushButton:hover { background: palette(alternate-base); border-color: palette(mid); }
+    QPushButton:focus { border-color: palette(highlight); }
+    QPushButton#btnPlayAudio, QPushButton#btnDockPlay {
+        background: palette(highlight); color: palette(highlighted-text); border-radius: 5px;
+    }
+    QPushButton#shuffleAction { padding: 0 8px; border-color: palette(mid); }
+    QSlider::groove:horizontal { height: 3px; background: palette(mid); border-radius: 1px; }
+    QSlider::sub-page:horizontal { background: palette(highlight); }
+    QSlider::handle:horizontal {
+        width: 10px; margin: -4px 0; border-radius: 5px; background: palette(window-text);
+    }
+"""
+
+
 class NativeAudioPlayerWindow(QMainWindow):
     def __init__(self, filepath_or_pool, parent=None, initial_file: str = None, start_position_ms: int = 0):
         super().__init__(None)
@@ -6203,6 +5355,7 @@ class NativeAudioPlayerWindow(QMainWindow):
                         self.current_index = 0
 
         self.start_position_ms = start_position_ms
+        self._pending_start_ms = 0
         self.shuffle_mode = False
         self.repeat_mode = "off"
 
@@ -6210,11 +5363,12 @@ class NativeAudioPlayerWindow(QMainWindow):
         self.is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
 
         self.setWindowTitle("MediaFlow Audio Player")
-        self.resize(520, 440)
-        self.setMinimumSize(480, 420)
+        self.resize(700, 348)
+        self.setMinimumSize(640, 332)
 
         self._build_ui()
-        self._apply_styling()
+        self.setStyleSheet(_TRANSPORT_STYLE)
+        _sync_global_mute(self.audio_output, parent)
 
         if self.filepath:
             self.load_track(self.filepath, start_pos_ms=self.start_position_ms, auto_play=True)
@@ -6222,9 +5376,9 @@ class NativeAudioPlayerWindow(QMainWindow):
     def _build_ui(self):
         central = QWidget(self)
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
+        body = QHBoxLayout(central)
+        body.setContentsMargins(24, 24, 24, 24)
+        body.setSpacing(24)
 
         # 1. Album Art 280x280 centered
         self.art_label = QLabel(self)
@@ -6233,32 +5387,38 @@ class NativeAudioPlayerWindow(QMainWindow):
         self.art_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.art_label.mousePressEvent = lambda e: self._toggle_playback() if e.button() == Qt.MouseButton.LeftButton else None
 
-        shadow = QGraphicsDropShadowEffect(self.art_label)
-        shadow.setBlurRadius(28)
-        shadow.setColor(QColor(0, 0, 0, 140 if self.is_dark else 70))
-        shadow.setOffset(0, 6)
-        self.art_label.setGraphicsEffect(shadow)
-        layout.addWidget(self.art_label, 0, Qt.AlignmentFlag.AlignCenter)
+        body.addWidget(self.art_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout = QVBoxLayout()
+        layout.setSpacing(12)
+        body.addLayout(layout, 1)
+        self.track_details = QLabel()
+        self.track_details.setStyleSheet("color: palette(text); font-size: 11px;")
+        layout.addWidget(self.track_details)
+        layout.addStretch()
 
-        # 2. Metadata (Title + Subtitle)
+        # Title and artist occupy the listening panel beside the cover.
         self.title_lbl = QLabel(self)
-        self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_lbl.setStyleSheet("font-size: 15px; font-weight: bold;")
+        self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.title_lbl.setStyleSheet("font-size: 23px; font-weight: 600;")
         self.title_lbl.setWordWrap(True)
         layout.addWidget(self.title_lbl)
 
         self.subtitle_lbl = QLabel(self)
-        self.subtitle_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.subtitle_lbl.setStyleSheet(f"font-size: 12px; color: {'#9ca3af' if self.is_dark else '#6b7280'};")
+        self.subtitle_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.subtitle_lbl.setWordWrap(True)
+        self.subtitle_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.subtitle_lbl.setStyleSheet("font-size: 12px; color: palette(text);")
         layout.addWidget(self.subtitle_lbl)
+        layout.addStretch()
 
         # 3. Timeline Slider with Elapsed/Total Time
         timeline_row = QHBoxLayout()
         timeline_row.setSpacing(8)
         self.lbl_elapsed = QLabel("00:00", self)
-        self.lbl_elapsed.setStyleSheet(f"font-size: 11px; font-family: monospace; color: {'#9ca3af' if self.is_dark else '#6b7280'};")
+        self.lbl_elapsed.setStyleSheet("font-size: 11px; font-family: monospace; color: palette(text);")
         self.lbl_total = QLabel("00:00", self)
-        self.lbl_total.setStyleSheet(f"font-size: 11px; font-family: monospace; color: {'#9ca3af' if self.is_dark else '#6b7280'};")
+        self.lbl_total.setStyleSheet("font-size: 11px; font-family: monospace; color: palette(text);")
 
         self.slider = ClickToSeekSlider(Qt.Orientation.Horizontal, self)
         self.slider.setRange(0, 1000)
@@ -6273,7 +5433,7 @@ class NativeAudioPlayerWindow(QMainWindow):
         # 4. Transport Controls Row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        btn_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
         self.btn_shuffle = QPushButton(self)
         self.btn_shuffle.setFixedSize(32, 32)
@@ -6302,7 +5462,7 @@ class NativeAudioPlayerWindow(QMainWindow):
         self.btn_play.setObjectName("btnPlayAudio")
         self.btn_play.setFixedSize(40, 40)
         self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_play.setIcon(get_vector_icon('play', self.is_dark))
+        self.btn_play.setIcon(get_vector_icon('play', self.is_dark, self.palette().highlightedText().color().name()))
         self.btn_play.setIconSize(QSize(22, 22))
         self.btn_play.setToolTip("Play / Pause (Space)")
         self.btn_play.clicked.connect(self._toggle_playback)
@@ -6336,7 +5496,7 @@ class NativeAudioPlayerWindow(QMainWindow):
         # 5. Volume Row
         vol_row = QHBoxLayout()
         vol_row.setSpacing(8)
-        vol_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vol_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
         self.btn_mute = QPushButton(self)
         self.btn_mute.setFixedSize(28, 28)
@@ -6356,7 +5516,7 @@ class NativeAudioPlayerWindow(QMainWindow):
 
         self.lbl_volume = QLabel("100%", self)
         self.lbl_volume.setFixedWidth(36)
-        self.lbl_volume.setStyleSheet(f"font-size: 11px; color: {'#9ca3af' if self.is_dark else '#6b7280'};")
+        self.lbl_volume.setStyleSheet("font-size: 11px; color: palette(text);")
         vol_row.addWidget(self.lbl_volume)
 
         layout.addLayout(vol_row)
@@ -6372,8 +5532,12 @@ class NativeAudioPlayerWindow(QMainWindow):
 
     def load_track(self, filepath: str, start_pos_ms: int = 0, auto_play: bool = True):
         self.filepath = os.path.abspath(filepath)
+        self._pending_start_ms = start_pos_ms
         meta = _load_track_metadata(self.filepath)
         self.setWindowTitle(f"MediaFlow Audio Player — {meta['title']}")
+        file_format = os.path.splitext(filepath)[1].lstrip(".").upper()
+        position = f"Track {self.current_index + 1} of {len(self.playlist)}"
+        self.track_details.setText(f"{position}  ·  {file_format}" if file_format else position)
         self.title_lbl.setText(meta['title'])
         self.title_lbl.setToolTip(meta['title'])
         self.subtitle_lbl.setText(f"{meta['artist']} • {meta['album']}")
@@ -6381,14 +5545,13 @@ class NativeAudioPlayerWindow(QMainWindow):
 
         art = _extract_album_art(self.filepath)
         if art is None:
-            art = _create_fallback_art_pixmap(280, 280, radius=14)
+            art = _create_fallback_art_pixmap(280, 280, radius=5)
         else:
-            art = _rounded_pixmap(art, 280, 280, radius=14)
+            art = _rounded_pixmap(art, 280, 280, radius=5)
         self.art_label.setPixmap(art)
 
         self.player.setSource(QUrl.fromLocalFile(self.filepath))
-        if start_pos_ms > 0:
-            self.player.setPosition(start_pos_ms)
+        self._apply_start_position(self.player.mediaStatus())
         if auto_play:
             self.player.play()
         self._update_play_button_text()
@@ -6444,15 +5607,15 @@ class NativeAudioPlayerWindow(QMainWindow):
         self._update_button_visuals()
 
     def _update_button_visuals(self):
-        accent = ('#a78bfa' if self.is_dark else '#6366f1')
+        accent = self.palette().highlight().color().name()
         if self.repeat_mode == 'one':
             self.btn_repeat.setIcon(get_vector_icon('repeat_one', self.is_dark, color_override=accent))
             self.btn_repeat.setToolTip("Repeat: One (L)")
-            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: rgba(167, 139, 250, 0.2);")
+            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: palette(alternate-base);")
         elif self.repeat_mode == 'all':
             self.btn_repeat.setIcon(get_vector_icon('repeat', self.is_dark, color_override=accent))
             self.btn_repeat.setToolTip("Repeat: All (L)")
-            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: rgba(167, 139, 250, 0.2);")
+            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: palette(alternate-base);")
         else:
             self.btn_repeat.setIcon(get_vector_icon('repeat', self.is_dark))
             self.btn_repeat.setToolTip("Repeat: Off (L)")
@@ -6461,13 +5624,20 @@ class NativeAudioPlayerWindow(QMainWindow):
         if self.shuffle_mode:
             self.btn_shuffle.setIcon(get_vector_icon('shuffle', self.is_dark, color_override=accent))
             self.btn_shuffle.setToolTip("Shuffle: On (S)")
-            self.btn_shuffle.setStyleSheet(f"border-color: {accent}; background: rgba(167, 139, 250, 0.2);")
+            self.btn_shuffle.setStyleSheet(f"border-color: {accent}; background: palette(alternate-base);")
         else:
             self.btn_shuffle.setIcon(get_vector_icon('shuffle', self.is_dark))
             self.btn_shuffle.setToolTip("Shuffle: Off (S)")
             self.btn_shuffle.setStyleSheet("")
 
+    def _apply_start_position(self, status):
+        if (self._pending_start_ms > 0 and self.player.isSeekable()
+                and status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia)):
+            position, self._pending_start_ms = self._pending_start_ms, 0
+            self.player.setPosition(position)
+
     def _on_media_status_changed(self, status):
+        self._apply_start_position(status)
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             if self.repeat_mode == 'one':
                 self.player.setPosition(0)
@@ -6497,7 +5667,7 @@ class NativeAudioPlayerWindow(QMainWindow):
 
     def _update_play_button_text(self):
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark))
+        self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark, self.palette().highlightedText().color().name()))
 
     def _position_changed(self, position):
         if not self.slider.isSliderDown():
@@ -6616,88 +5786,6 @@ class NativeAudioPlayerWindow(QMainWindow):
                 if os.path.isdir(norm_folder):
                     subprocess.Popen(["xdg-open", norm_folder])
 
-    def _apply_styling(self):
-        if self.is_dark:
-            self.setStyleSheet("""
-                QMainWindow { background-color: #0b091a; }
-                QLabel { color: #f3f4f6; }
-                QPushButton {
-                    background-color: rgba(255, 255, 255, 0.05);
-                    color: #f3f4f6;
-                    border: 1px solid rgba(255, 255, 255, 0.12);
-                    border-radius: 6px;
-                    font-size: 11px;
-                }
-                QPushButton:hover {
-                    background-color: rgba(255, 255, 255, 0.14);
-                    border-color: #a78bfa;
-                }
-                QPushButton#btnPlayAudio {
-                    background-color: #6366f1;
-                    border: 1px solid #818cf8;
-                    border-radius: 20px;
-                }
-                QPushButton#btnPlayAudio:hover {
-                    background-color: #4f46e5;
-                }
-                QSlider::groove:horizontal {
-                    height: 5px;
-                    background: #27273a;
-                    border-radius: 2px;
-                }
-                QSlider::sub-page:horizontal {
-                    background: #a78bfa;
-                    border-radius: 2px;
-                }
-                QSlider::handle:horizontal {
-                    width: 12px;
-                    margin-top: -4px;
-                    margin-bottom: -4px;
-                    border-radius: 6px;
-                    background: #ffffff;
-                }
-            """)
-        else:
-            self.setStyleSheet("""
-                QMainWindow { background-color: #f8fafc; }
-                QLabel { color: #0f172a; }
-                QPushButton {
-                    background-color: #ffffff;
-                    color: #1e293b;
-                    border: 1px solid #cbd5e1;
-                    border-radius: 6px;
-                    font-size: 11px;
-                }
-                QPushButton:hover {
-                    background-color: #e2e8f0;
-                    border-color: #6366f1;
-                }
-                QPushButton#btnPlayAudio {
-                    background-color: #6366f1;
-                    border: 1px solid #4f46e5;
-                    border-radius: 20px;
-                }
-                QPushButton#btnPlayAudio:hover {
-                    background-color: #4f46e5;
-                }
-                QSlider::groove:horizontal {
-                    height: 5px;
-                    background: #e2e8f0;
-                    border-radius: 2px;
-                }
-                QSlider::sub-page:horizontal {
-                    background: #6366f1;
-                    border-radius: 2px;
-                }
-                QSlider::handle:horizontal {
-                    width: 12px;
-                    margin-top: -4px;
-                    margin-bottom: -4px;
-                    border-radius: 6px;
-                    background: #4338ca;
-                }
-            """)
-
     def closeEvent(self, event):
         self.player.stop()
         self.player.setSource(QUrl())
@@ -6765,8 +5853,12 @@ class AudioPlayerBar(QFrame):
         meta_col.addWidget(self.subtitle_lbl)
 
         left_layout.addLayout(meta_col)
-        left_widget.setFixedWidth(280)
-        bar_layout.addWidget(left_widget)
+        left_widget.setMinimumWidth(130)
+        left_widget.setMaximumWidth(260)
+        left_widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        for label in (self.title_lbl, self.subtitle_lbl):
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bar_layout.addWidget(left_widget, 1)
 
         # 2. Center Group (Transport + Timeline)
         center_widget = QWidget(self)
@@ -6806,7 +5898,7 @@ class AudioPlayerBar(QFrame):
         self.btn_play.setObjectName("btnDockPlay")
         self.btn_play.setFixedSize(34, 34)
         self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_play.setIcon(get_vector_icon('play', self.is_dark))
+        self.btn_play.setIcon(get_vector_icon('play', self.is_dark, self.palette().highlightedText().color().name()))
         self.btn_play.setIconSize(QSize(18, 18))
         self.btn_play.setToolTip("Play / Pause")
         self.btn_play.clicked.connect(self.play_pause)
@@ -6854,7 +5946,7 @@ class AudioPlayerBar(QFrame):
         time_row.addWidget(self.lbl_total)
         center_layout.addLayout(time_row)
 
-        bar_layout.addWidget(center_widget, 1)
+        bar_layout.addWidget(center_widget, 2)
 
         # 3. Right Group (Volume + Pop-out)
         right_widget = QWidget(self)
@@ -6892,14 +5984,24 @@ class AudioPlayerBar(QFrame):
         self.btn_popout.clicked.connect(self.popout_detached_player)
         right_layout.addWidget(self.btn_popout)
 
-        right_widget.setFixedWidth(200)
         bar_layout.addWidget(right_widget)
+
+    @property
+    def current_row(self):
+        return self._current_index.row()
+
+    @current_row.setter
+    def current_row(self, row):
+        table = self.media_tab.table
+        self._current_index = QPersistentModelIndex(table.model().index(row, self.media_tab.COL_FILENAME))
 
     def play_row(self, row: int):
         if row < 0 or row >= self.media_tab.table.rowCount():
             return
         info = self.media_tab._get_row_info(row)
         if not info: return
+        if not self.current_filepath and getattr(self.media_tab.window(), 'global_mute', False):
+            _sync_global_mute(self.audio_output, self.media_tab.window())
         self.current_row = row
         self.current_filepath = os.path.abspath(info.filepath)
 
@@ -6929,8 +6031,10 @@ class AudioPlayerBar(QFrame):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
         else:
-            if not self.current_filepath and self.media_tab.table.rowCount() > 0:
-                self.play_row(0)
+            if not self.current_filepath:
+                first = self._find_first_visible_row()
+                if first != -1:
+                    self.play_row(first)
             else:
                 self.player.play()
         self._update_play_button_text()
@@ -7012,15 +6116,15 @@ class AudioPlayerBar(QFrame):
         self._update_button_visuals()
 
     def _update_button_visuals(self):
-        accent = ('#a78bfa' if self.is_dark else '#6366f1')
+        accent = self.palette().highlight().color().name()
         if self.repeat_mode == 'one':
             self.btn_repeat.setIcon(get_vector_icon('repeat_one', self.is_dark, color_override=accent))
             self.btn_repeat.setToolTip("Repeat: One")
-            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: rgba(167, 139, 250, 0.2);")
+            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: palette(alternate-base);")
         elif self.repeat_mode == 'all':
             self.btn_repeat.setIcon(get_vector_icon('repeat', self.is_dark, color_override=accent))
             self.btn_repeat.setToolTip("Repeat: All")
-            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: rgba(167, 139, 250, 0.2);")
+            self.btn_repeat.setStyleSheet(f"border-color: {accent}; background: palette(alternate-base);")
         else:
             self.btn_repeat.setIcon(get_vector_icon('repeat', self.is_dark))
             self.btn_repeat.setToolTip("Repeat: Off")
@@ -7029,7 +6133,7 @@ class AudioPlayerBar(QFrame):
         if self.shuffle_mode:
             self.btn_shuffle.setIcon(get_vector_icon('shuffle', self.is_dark, color_override=accent))
             self.btn_shuffle.setToolTip("Shuffle: On")
-            self.btn_shuffle.setStyleSheet(f"border-color: {accent}; background: rgba(167, 139, 250, 0.2);")
+            self.btn_shuffle.setStyleSheet(f"border-color: {accent}; background: palette(alternate-base);")
         else:
             self.btn_shuffle.setIcon(get_vector_icon('shuffle', self.is_dark))
             self.btn_shuffle.setToolTip("Shuffle: Off")
@@ -7064,7 +6168,7 @@ class AudioPlayerBar(QFrame):
 
     def _update_play_button_text(self):
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark))
+        self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark, self.palette().highlightedText().color().name()))
 
     def _position_changed(self, position):
         if not self.slider.isSliderDown():
@@ -7111,10 +6215,12 @@ class AudioPlayerBar(QFrame):
                     if info:
                         audio_files.append(os.path.abspath(info.filepath))
 
-            player_win = NativeAudioPlayerWindow(audio_files or self.current_filepath, parent=main_win, initial_file=self.current_filepath, start_position_ms=pos)
+            if self.current_filepath not in audio_files:
+                audio_files.insert(0, self.current_filepath)
+            player_win = NativeAudioPlayerWindow(audio_files, parent=main_win, initial_file=self.current_filepath, start_position_ms=pos)
+            if not was_playing:
+                player_win.player.pause()
             player_win.show()
-            if was_playing:
-                player_win.player.play()
             main_win._native_players.append(player_win)
 
     def stop(self):
@@ -7141,96 +6247,9 @@ class AudioPlayerBar(QFrame):
         self._update_play_button_text()
         self._update_button_visuals()
 
-        if is_dark:
-            self.setStyleSheet("""
-                QFrame#audioPlayerBar {
-                    background-color: #111827;
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 8px;
-                }
-                QLabel { color: #f3f4f6; }
-                QPushButton {
-                    background-color: rgba(255, 255, 255, 0.05);
-                    color: #f3f4f6;
-                    border: 1px solid rgba(255, 255, 255, 0.1);
-                    border-radius: 5px;
-                    font-size: 11px;
-                }
-                QPushButton:hover {
-                    background-color: rgba(255, 255, 255, 0.12);
-                    border-color: #a78bfa;
-                }
-                QPushButton#btnDockPlay {
-                    background-color: #6366f1;
-                    border: 1px solid #818cf8;
-                    border-radius: 17px;
-                }
-                QPushButton#btnDockPlay:hover {
-                    background-color: #4f46e5;
-                }
-                QSlider::groove:horizontal {
-                    height: 4px;
-                    background: #27273a;
-                    border-radius: 2px;
-                }
-                QSlider::sub-page:horizontal {
-                    background: #a78bfa;
-                    border-radius: 2px;
-                }
-                QSlider::handle:horizontal {
-                    width: 10px;
-                    margin-top: -3px;
-                    margin-bottom: -3px;
-                    border-radius: 5px;
-                    background: #ffffff;
-                }
-            """)
-            self.subtitle_lbl.setStyleSheet("font-size: 11px; color: #9ca3af;")
-        else:
-            self.setStyleSheet("""
-                QFrame#audioPlayerBar {
-                    background-color: #f8fafc;
-                    border: 1px solid #e2e8f0;
-                    border-radius: 8px;
-                }
-                QLabel { color: #0f172a; }
-                QPushButton {
-                    background-color: #ffffff;
-                    color: #1e293b;
-                    border: 1px solid #cbd5e1;
-                    border-radius: 5px;
-                    font-size: 11px;
-                }
-                QPushButton:hover {
-                    background-color: #e2e8f0;
-                    border-color: #6366f1;
-                }
-                QPushButton#btnDockPlay {
-                    background-color: #6366f1;
-                    border: 1px solid #4f46e5;
-                    border-radius: 17px;
-                }
-                QPushButton#btnDockPlay:hover {
-                    background-color: #4f46e5;
-                }
-                QSlider::groove:horizontal {
-                    height: 4px;
-                    background: #e2e8f0;
-                    border-radius: 2px;
-                }
-                QSlider::sub-page:horizontal {
-                    background: #6366f1;
-                    border-radius: 2px;
-                }
-                QSlider::handle:horizontal {
-                    width: 10px;
-                    margin-top: -3px;
-                    margin-bottom: -3px;
-                    border-radius: 5px;
-                    background: #4338ca;
-                }
-            """)
-            self.subtitle_lbl.setStyleSheet("font-size: 11px; color: #64748b;")
+        self.setStyleSheet(_TRANSPORT_STYLE)
+        self.subtitle_lbl.setStyleSheet("font-size: 11px; color: palette(text);")
+
 
 class NativeVideoPlayerWindow(QMainWindow):
     def __init__(self, filepath_or_pool, parent=None, start_random_time: bool = False, initial_file: str = None):
@@ -7283,7 +6302,8 @@ class NativeVideoPlayerWindow(QMainWindow):
         
         # Central widget and layout
         central = QWidget(self)
-        central.setStyleSheet("background-color: #000000;")
+        central.setObjectName("videoStage")
+        central.setStyleSheet("QWidget#videoStage { background: #101214; }")
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -7297,15 +6317,14 @@ class NativeVideoPlayerWindow(QMainWindow):
         
         # Controls widget
         self.controls_widget = QWidget(central)
-        self.controls_widget.setFixedHeight(60)
+        self.controls_widget.setObjectName('transportDeck')
+        self.controls_widget.setMinimumHeight(68)
+        self.controls_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         is_dark = getattr(parent, 'current_theme', 'dark') == 'dark' if parent else True
-        self.controls_widget.setStyleSheet(
-            "background: #09071c; border-top: 1px solid rgba(167, 139, 250, 0.2);" if is_dark else
-            "background: #f8fafc; border-top: 1px solid #e2e8f0;"
-        )
+        self.controls_widget.setStyleSheet(_TRANSPORT_STYLE)
         
         controls_layout = QVBoxLayout(self.controls_widget)
-        controls_layout.setContentsMargins(12, 4, 12, 4)
+        controls_layout.setContentsMargins(16, 6, 16, 6)
         controls_layout.setSpacing(4)
         
         # Seek slider and time label row
@@ -7322,7 +6341,7 @@ class NativeVideoPlayerWindow(QMainWindow):
         self.time_label = QLabel("00:00 / 00:00", self.controls_widget)
         self.time_label.setFixedWidth(100)
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.time_label.setStyleSheet("font-size: 11px;")
+        self.time_label.setFont(_mono_font(9))
         seek_layout.addWidget(self.time_label)
         controls_layout.addLayout(seek_layout)
         
@@ -7383,42 +6402,23 @@ class NativeVideoPlayerWindow(QMainWindow):
         
         buttons_layout.addStretch()
         
-        btn_rnd_style = (
-            "QPushButton { background: rgba(139, 92, 246, 0.15); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.4); "
-            "border-radius: 6px; font-weight: 600; font-size: 11px; padding: 0 10px; } "
-            "QPushButton:hover { background: rgba(139, 92, 246, 0.3); border-color: #a78bfa; color: #ffffff; }"
-        ) if is_dark else (
-            "QPushButton { background: #e0e7ff; color: #4338ca; border: 1px solid #cbd5e1; "
-            "border-radius: 6px; font-weight: 600; font-size: 11px; padding: 0 10px; } "
-            "QPushButton:hover { background: #c7d2fe; border-color: #6366f1; }"
-        )
-        btn_time_style = (
-            "QPushButton { background: rgba(34, 211, 238, 0.12); color: #22d3ee; border: 1px solid rgba(34, 211, 238, 0.4); "
-            "border-radius: 6px; font-weight: 600; font-size: 11px; padding: 0 10px; } "
-            "QPushButton:hover { background: rgba(34, 211, 238, 0.25); border-color: #67e8f9; color: #ffffff; }"
-        ) if is_dark else (
-            "QPushButton { background: #e0f2fe; color: #0284c7; border: 1px solid #bae6fd; "
-            "border-radius: 6px; font-weight: 600; font-size: 11px; padding: 0 10px; } "
-            "QPushButton:hover { background: #bae6fd; border-color: #0284c7; }"
-        )
-
         # Randomizer Button 1: Randomize video file
-        self.btn_random_file = QPushButton(" 🎲 Random Video", self.controls_widget)
+        self.btn_random_file = QPushButton("Shuffle video", self.controls_widget)
         self.btn_random_file.setFixedHeight(30)
         self.btn_random_file.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_random_file.setIcon(get_vector_icon('shuffle', is_dark))
-        self.btn_random_file.setStyleSheet(btn_rnd_style)
+        self.btn_random_file.setObjectName('shuffleAction')
         self.btn_random_file.setToolTip("Play random video from loaded files (R)")
         self.btn_random_file.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_random_file.clicked.connect(self.play_random_file)
         buttons_layout.addWidget(self.btn_random_file)
 
         # Randomizer Button 2: Randomize video time
-        self.btn_random_time = QPushButton(" ⏱ Random Time", self.controls_widget)
+        self.btn_random_time = QPushButton("Shuffle position", self.controls_widget)
         self.btn_random_time.setFixedHeight(30)
         self.btn_random_time.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_random_time.setIcon(get_vector_icon('sync', is_dark))
-        self.btn_random_time.setStyleSheet(btn_time_style)
+        self.btn_random_time.setObjectName('shuffleAction')
         self.btn_random_time.setToolTip("Jump to random timestamp in current video (T)")
         self.btn_random_time.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_random_time.clicked.connect(self.randomize_current_time)
@@ -8023,10 +7023,8 @@ class SingleVideoSubPlayer(QWidget):
         # Use true application top-level window (MainWindow)
         main_win = parent_window.window() if parent_window else self.window()
         is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
-        self.controls_widget.setStyleSheet(
-            "background: #09071c; border-top: 1px solid rgba(167, 139, 250, 0.2);" if is_dark else
-            "background: #f8fafc; border-top: 1px solid #e2e8f0;"
-        )
+        self.controls_widget.setObjectName('transportDeck')
+        self.controls_widget.setStyleSheet(_TRANSPORT_STYLE)
         
         controls_layout = QVBoxLayout(self.controls_widget)
         controls_layout.setContentsMargins(6, 2, 6, 2)
@@ -8098,10 +7096,8 @@ class SingleVideoSubPlayer(QWidget):
         # Load and play
         self.player.setSource(QUrl.fromLocalFile(filepath))
         
-        global_mute = getattr(main_win, 'global_mute', False) if main_win else False
-        self.audio_output.setMuted(global_mute)
         self.audio_output.setVolume(0.7)
-        self.btn_mute.setIcon(get_vector_icon('mute' if global_mute else 'unmute', is_dark))
+        _sync_global_mute(self.audio_output, parent_window)
         
         self.player.play()
         self.filepath = filepath
@@ -8362,12 +7358,13 @@ class _ComparisonPane(QWidget):
 
         # Header bar
         header = QHBoxLayout()
-        title_lbl = QLabel(title_text)
-        title_lbl.setStyleSheet("font-weight: 800; font-size: 13px; color: #a78bfa; text-transform: uppercase; letter-spacing: 1px;")
-        header.addWidget(title_lbl)
-        header.addStretch()
+        title_lbl = QLabel(info.filename)
+        title_lbl.setToolTip(f"{title_text} · {info.filepath}")
+        title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title_lbl.setStyleSheet("font-weight: 600; font-size: 15px;")
+        header.addWidget(title_lbl, 1)
 
-        is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark' if self.window() else True
+        is_dark = self.palette().window().color().lightness() < 128
         self.is_dark = is_dark
         btn_delete = QPushButton("Delete File")
         btn_delete.setObjectName("btnDelete")
@@ -8402,7 +7399,7 @@ class _ComparisonPane(QWidget):
             slider_row.addWidget(self.seek_slider, 1)
 
             self.time_label = QLabel("00:00 / 00:00")
-            self.time_label.setStyleSheet("font-family: monospace; font-size: 10px; color: #a78bfa;")
+            self.time_label.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
             slider_row.addWidget(self.time_label)
             ctrls.addLayout(slider_row)
 
@@ -8451,13 +7448,14 @@ class _ComparisonPane(QWidget):
                 img_label.setPixmap(pix.scaled(540, 360, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             else:
                 img_label.setText("Failed to load image")
-            img_label.setStyleSheet("background: #09071c; border-radius: 8px; border: 1px solid rgba(167, 139, 250, 0.15);")
+            img_label.setStyleSheet("background: palette(base); border: 1px solid palette(mid); border-radius: 3px;")
             layout.addWidget(img_label, 1)
 
         else:
             other_box = QFrame(self)
             other_box.setMinimumHeight(140 if info.media_type == 'audio' else 200)
-            other_box.setStyleSheet("background: #09071c; border-radius: 8px;")
+            other_box.setObjectName("comparisonStage")
+            other_box.setStyleSheet("#comparisonStage { background: palette(base); border: 1px solid palette(mid); border-radius: 3px; }")
             o_layout = QVBoxLayout(other_box)
             icon_lbl = QLabel()
             icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -8486,7 +7484,7 @@ class _ComparisonPane(QWidget):
                 slider_row.addWidget(self.seek_slider, 1)
 
                 self.time_label = QLabel("00:00 / 00:00")
-                self.time_label.setStyleSheet("font-family: monospace; font-size: 10px; color: #a78bfa;")
+                self.time_label.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
                 slider_row.addWidget(self.time_label)
                 ctrls.addLayout(slider_row)
 
@@ -8534,9 +7532,11 @@ class _ComparisonPane(QWidget):
             except (TypeError, RuntimeError):
                 pass
 
+        if self.audio_output is not None:
+            _sync_global_mute(self.audio_output, parent_window)
+
         # Metadata Card
         meta_group = QGroupBox("Properties")
-        meta_group.setStyleSheet("QGroupBox { font-size: 11px; font-weight: bold; margin-top: 8px; } QGroupBox::title { color: #c4b5fd; }")
         self.meta_form = QFormLayout(meta_group)
         self.meta_form.setContentsMargins(10, 12, 10, 10)
         self.meta_form.setSpacing(6)
@@ -8545,7 +7545,7 @@ class _ComparisonPane(QWidget):
         self.lbl_filename.setWordWrap(True)
         self.lbl_folder = QLabel(os.path.dirname(info.filepath))
         self.lbl_folder.setWordWrap(True)
-        self.lbl_folder.setStyleSheet("color: #9ca3af; font-size: 10px;")
+        self.lbl_folder.setStyleSheet("font-size: 11px;")
 
         res_str = f"{info.width} × {info.height}" if info.width and info.height else (getattr(info, 'resolution', '') or "—")
         self.lbl_res = QLabel(res_str)
@@ -8572,10 +7572,8 @@ class _ComparisonPane(QWidget):
         layout.addWidget(meta_group)
 
     def highlight_diffs(self, other_info: MediaInfo):
-        is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark' if self.window() else True
-        diff_style = "color: #fbbf24; font-weight: bold; background: rgba(245, 158, 11, 0.15); border-radius: 4px; padding: 1px 4px;"
-        same_color = "#e0e0e0" if is_dark else "#0f172a"
-        same_style = f"color: {same_color}; font-weight: normal; background: transparent; padding: 1px 4px;"
+        diff_style = "color: palette(link); font-weight: 600; background: palette(highlight); border-radius: 2px; padding: 2px 4px;"
+        same_style = "color: palette(text); background: transparent; padding: 2px 4px;"
 
         # Resolution
         my_res = (self.info.width, self.info.height)
@@ -9026,7 +8024,7 @@ class SkeletonThumbLabel(QLabel):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect().adjusted(1, 1, -1, -1))
         painter.setPen(Qt.PenStyle.NoPen)
-        base = QColor("#1A1734") if is_dark else QColor("#E7E9F2")
+        base = self.palette().alternateBase().color()
         painter.setBrush(base)
         painter.drawRoundedRect(rect, 8, 8)
         # Moving highlight sweep
@@ -9047,11 +8045,30 @@ class SkeletonThumbLabel(QLabel):
         painter.end()
 
 
-class EmptyStateWidget(QWidget):
-    """Beginner-friendly empty state: what to do next + one glowing CTA.
+class LibraryCover(QWidget):
+    """Paint a centered crop of the library artwork at the available size."""
 
-    Shown as view-stack page 2 whenever a tab has no rows.
-    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.artwork = QPixmap(get_resource_path(os.path.join("assets", "library-cover.jpg")))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        if self.artwork.isNull() or not self.width() or not self.height():
+            return
+        w, h = self.artwork.width(), self.artwork.height()
+        scale = max(self.width() / w, self.height() / h)
+        crop_w, crop_h = self.width() / scale, self.height() / scale
+        src = QRectF((w - crop_w) / 2, (h - crop_h) / 2, crop_w, crop_h)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(QRectF(self.rect()), self.artwork, src)
+        painter.end()
+
+
+class EmptyStateWidget(QFrame):
+    """An import prompt for libraries and a distinct empty result for saved searches."""
 
     ADD_METHODS = {'video': '_add_video_folder', 'image': '_add_image_folder',
                    'audio': '_add_audio_folder', 'pdf': '_add_pdf_folder',
@@ -9060,41 +8077,73 @@ class EmptyStateWidget(QWidget):
     def __init__(self, media_type: str, parent=None):
         super().__init__(parent)
         self.media_type = media_type
-        lay = QVBoxLayout(self)
-        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.setSpacing(10)
+        self.setObjectName("libraryCanvas")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 10, 16, 10)
+        outer.addStretch(1)
+        self.prompt = QFrame()
+        self.prompt.setObjectName("libraryImportPanel")
+        self.prompt.setMaximumSize(1020, 300)
+        self.prompt.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        prompt_row = QHBoxLayout(self.prompt)
+        prompt_row.setContentsMargins(1, 1, 1, 1)
+        prompt_row.setSpacing(0)
 
-        self.icon_lbl = QLabel()
-        self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon = get_vector_icon('folder', True)
-        self.icon_lbl.setPixmap(icon.pixmap(128, 128))
-        lay.addWidget(self.icon_lbl)
-        lay.addSpacing(8)
-
-        self.title_lbl = QLabel("Your library is empty")
+        text_panel = QWidget()
+        copy = QVBoxLayout(text_panel)
+        copy.setContentsMargins(24, 14, 24, 14)
+        copy.setSpacing(8)
+        copy.addStretch()
+        smart = getattr(parent, 'is_smart_folder', False)
+        media_name = {'video': 'videos', 'image': 'images', 'audio': 'audio files',
+                      'pdf': 'PDFs'}.get(media_type, 'files')
+        self.title_lbl = QLabel("No matching files" if smart else f"Add your first {media_name}")
         self.title_lbl.setObjectName("emptyTitle")
-        self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self.title_lbl)
-
-        self.sub_lbl = QLabel("Drop a folder anywhere in the window, or click below to add one.")
+        self.title_lbl.setWordWrap(True)
+        copy.addWidget(self.title_lbl)
+        message = (f"Files that match “{parent.smart_query}” will appear here." if smart else
+                   "Choose a source folder or drag one into the window to index its files.")
+        self.sub_lbl = QLabel(message)
         self.sub_lbl.setObjectName("emptySub")
-        self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self.sub_lbl)
-
-        self.cta_btn = QPushButton("＋  Add Folder")
+        self.sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.sub_lbl.setWordWrap(True)
+        self.sub_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        copy.addWidget(self.sub_lbl)
+        copy.addSpacing(6)
+        self.cta_btn = QPushButton("Open library" if smart else "Choose folder")
         self.cta_btn.setObjectName("btnSelectFolder")
         self.cta_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cta_btn.setFixedHeight(44)
-        self.cta_btn.setMinimumWidth(200)
-        method = self.ADD_METHODS.get(media_type, '_add_video_folder')
-        self.cta_btn.clicked.connect(lambda: self._trigger(method))
-        lay.addWidget(self.cta_btn, 0, Qt.AlignmentFlag.AlignCenter)
-        lay.addSpacing(6)
+        self.cta_btn.setMinimumHeight(32)
+        if smart:
+            self.cta_btn.clicked.connect(self._open_library)
+        else:
+            method = self.ADD_METHODS.get(media_type, '_add_video_folder')
+            self.cta_btn.clicked.connect(lambda: self._trigger(method))
+        copy.addWidget(self.cta_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        copy.addStretch()
+        prompt_row.addWidget(text_panel, 4)
+        self.cover = LibraryCover() if not smart else None
+        if self.cover is not None and not self.cover.artwork.isNull():
+            prompt_row.addWidget(self.cover, 6)
+        elif self.cover is not None:
+            self.cover.deleteLater()
+            self.cover = None
+        hero = QHBoxLayout()
+        hero.addStretch(1)
+        hero.addWidget(self.prompt, 24)
+        hero.addStretch(1)
+        outer.addLayout(hero, 4)
+        outer.addStretch(1)
 
-        self.steps_lbl = QLabel("1. Add folder    →    2. Edit Name / Rating    →    3. Process All   (Ctrl+Z undoes everything)")
-        self.steps_lbl.setObjectName("emptySteps")
-        self.steps_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(self.steps_lbl)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.cover is not None:
+            self.cover.setVisible(self.width() >= 570)
+
+    def _open_library(self):
+        switch = getattr(self.window(), '_switch_page', None)
+        if switch:
+            switch({'video': 0, 'image': 1, 'audio': 2, 'pdf': 3}.get(self.media_type, 0))
 
     def _trigger(self, method_name: str):
         w = self.window()
@@ -9102,17 +8151,6 @@ class EmptyStateWidget(QWidget):
             fn = getattr(w, method_name, None) or getattr(w, '_add_video_folder', None)
             if callable(fn):
                 fn()
-
-    def update_theme(self, is_dark: bool):
-        w = self.window()
-        accent = getattr(w, 'theme_accent', None) if w is not None else None
-        if not accent:
-            accent = Nebula.ACCENT if is_dark else Nebula.ACCENT_L
-        apply_glow(self.cta_btn, accent, 26, 90)
-        if hasattr(self, 'icon_lbl') and self.icon_lbl:
-            icon = get_vector_icon('folder', is_dark)
-            self.icon_lbl.setPixmap(icon.pixmap(128, 128))
-
 
 def _make_toolbar_divider() -> QFrame:
     sep = QFrame()
@@ -9128,8 +8166,8 @@ def _make_toolbar_divider() -> QFrame:
 
 DEFAULT_PRESET_NAME = "Default"
 
-_DASH_PALETTE = ["#a78bfa", "#34d399", "#60a5fa", "#fbbf24",
-                 "#f472b6", "#22d3ee", "#f87171", "#a3e635"]
+_DASH_PALETTE = ["#5B9F91", "#7594AC", "#BA936C", "#829B79",
+                 "#A98FA4", "#A9A16D", "#789FAD", "#AA8478"]
 
 
 def _norm_key(path: str) -> str:
@@ -9233,8 +8271,8 @@ class LibraryDashboardDialog(QDialog):
         root.setContentsMargins(18, 18, 18, 14)
         root.setSpacing(12)
 
-        title = QLabel("Library Dashboard")
-        title.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {'#a78bfa' if is_dark else '#4338ca'};")
+        title = QLabel("Library overview")
+        title.setObjectName("settingsTitle")
         root.addWidget(title)
 
         scroll = QScrollArea()
@@ -9297,20 +8335,16 @@ class LibraryDashboardDialog(QDialog):
             stats.append((name, len(infos), len(valid), size, ready, renames))
         return stats
 
-    def _stat_card(self, caption, value_text, is_dark, accent):
+    def _stat_card(self, caption, value_text):
         card = QFrame()
-        card.setStyleSheet(
-            "QFrame { background: %s; border: 1px solid %s; border-radius: 10px; }"
-            % ("rgba(255,255,255,0.04)" if is_dark else "rgba(255,255,255,0.70)",
-               "rgba(167,139,250,0.25)" if is_dark else "rgba(67,56,202,0.15)")
-        )
+        card.setObjectName("dashboardMetric")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(2)
         val = QLabel(str(value_text))
-        val.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {accent}; border: none; background: transparent;")
+        val.setObjectName("statValue")
         cap = QLabel(caption)
-        cap.setStyleSheet(f"font-size: 11px; color: {'#9ca3af' if is_dark else '#64748b'}; border: none; background: transparent;")
+        cap.setObjectName("libraryFieldLabel")
         lay.addWidget(val)
         lay.addWidget(cap)
         return card
@@ -9325,14 +8359,14 @@ class LibraryDashboardDialog(QDialog):
         row = QHBoxLayout()
         row.setSpacing(10)
         cards = [
-            ("Total Files", f"{total_files}", "#a78bfa"),
-            ("Valid", valid_pct, "#34d399"),
-            ("Total Size", format_size(total_size) if total_size else "0 B", "#60a5fa"),
-            ("Ready to Rename", f"{total_ready}", "#fbbf24"),
-            ("Session Renames", f"{total_renames}", "#f472b6"),
+            ("Total Files", f"{total_files}"),
+            ("Valid", valid_pct),
+            ("Total Size", format_size(total_size) if total_size else "0 B"),
+            ("Ready to Rename", f"{total_ready}"),
+            ("Session Renames", f"{total_renames}"),
         ]
-        for caption, value, accent in cards:
-            row.addWidget(self._stat_card(caption, value, is_dark, accent))
+        for caption, value in cards:
+            row.addWidget(self._stat_card(caption, value))
         self._content_lay.addLayout(row)
 
     def _build_charts(self, stats, is_dark):
@@ -10677,7 +9711,7 @@ class OverlayResizeHandle(QWidget):
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             is_dark = getattr(self.media_tab.window(), 'current_theme', 'dark') == 'dark' if self.media_tab.window() else True
-            color = QColor(167, 139, 250, 160) if is_dark else QColor(99, 102, 241, 140)
+            color = self.palette().link().color()
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             h = min(48, max(24, int(self.height() * 0.15)))
@@ -10798,21 +9832,24 @@ class MediaTab(QWidget):
 
     def _build_ui(self):
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(24, 24, 24, 12)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(22, 12, 22, 10)
+        root_layout.setSpacing(8)
         control_panel = QFrame()
-        control_panel.setObjectName("controlPanel")
+        control_panel.setObjectName("libraryToolbar")
         ctrl_layout = QVBoxLayout(control_panel)
-        ctrl_layout.setContentsMargins(12, 10, 12, 10)
-        ctrl_layout.setSpacing(10)
+        ctrl_layout.setContentsMargins(0, 0, 0, 0)
+        ctrl_layout.setSpacing(6)
+        self.toolbar_groups = QHBoxLayout()
+        self.toolbar_groups.setSpacing(8)
         row1_layout = QHBoxLayout()
         row1_layout.setContentsMargins(0, 0, 0, 0)
-        row1_layout.setSpacing(12)
+        row1_layout.setSpacing(4)
 
         main_win = self.window()
         is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
 
-        self.btn_load = QPushButton("Sync Files")
+        self.btn_load = QPushButton("Sync")
+        self.btn_load.setToolTip("Rescan source folders (Ctrl+R)")
         self.btn_load.setObjectName("btnLoadFiles")
         self.btn_load.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_load.clicked.connect(self._on_load_files)
@@ -10820,7 +9857,7 @@ class MediaTab(QWidget):
         self.btn_load.setIcon(get_vector_icon('sync', is_dark))
         self.btn_load.setIconSize(QSize(16, 16))
 
-        self.btn_stop = QPushButton("Stop Loading")
+        self.btn_stop = QPushButton("Stop")
         self.btn_stop.setObjectName("btnStopLoading")
         self.btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_stop.clicked.connect(self._on_stop_loading)
@@ -10828,7 +9865,8 @@ class MediaTab(QWidget):
         self.btn_stop.setIcon(get_vector_icon('stop', is_dark))
         self.btn_stop.setIconSize(QSize(16, 16))
 
-        self.btn_clear = QPushButton("Clear List")
+        self.btn_clear = QPushButton("Clear")
+        self.btn_clear.setToolTip("Clear this file list")
         self.btn_clear.setObjectName("btnClearAll")
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(self._on_clear)
@@ -10849,9 +9887,9 @@ class MediaTab(QWidget):
         row1_layout.addWidget(self.btn_clear)
         row1_layout.addWidget(self.btn_watch)
         row1_layout.addWidget(_make_toolbar_divider())
-        row1_layout.addStretch()
-
-        self.btn_view_mode = QPushButton("Grid View")
+        self.btn_view_mode = QPushButton("")
+        self.btn_view_mode.setToolTip("Switch to grid view")
+        self.btn_view_mode.setAccessibleName("Switch to grid view")
         self.btn_view_mode.setObjectName("btnViewMode")
         self.btn_view_mode.setCheckable(True)
         self.btn_view_mode.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -10867,7 +9905,9 @@ class MediaTab(QWidget):
         self.btn_toggle_preview.setIcon(get_vector_icon('preview', is_dark))
         self.btn_toggle_preview.setIconSize(QSize(16, 16))
 
-        self.btn_toggle_stats = QPushButton("Stats")
+        self.btn_toggle_stats = QPushButton("")
+        self.btn_toggle_stats.setToolTip("Library statistics")
+        self.btn_toggle_stats.setAccessibleName("Library statistics")
         self.btn_toggle_stats.setObjectName("btnToggleStats")
         self.btn_toggle_stats.setCheckable(True)
         self.btn_toggle_stats.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -10881,36 +9921,31 @@ class MediaTab(QWidget):
 
         row2_layout = QHBoxLayout()
         row2_layout.setContentsMargins(0, 0, 0, 0)
-        row2_layout.setSpacing(12)
-        self.stat_total = self._make_stat_card("0", "TOTAL FILES")
-        self.stat_valid = self._make_stat_card("0", "VALID")
-        self.stat_unsupported = self._make_stat_card("0", "UNSUPPORTED")
-        self.stat_size = self._make_stat_card("0 B", "TOTAL SIZE")
+        row2_layout.setSpacing(16)
+        self.stat_total = self._make_stat_card("0", "Files")
+        self.stat_valid = self._make_stat_card("0", "Valid")
+        self.stat_unsupported = self._make_stat_card("0", "Unsupported")
+        self.stat_size = self._make_stat_card("0 B", "Size")
         row2_layout.addWidget(self.stat_total)
         row2_layout.addWidget(self.stat_valid)
         row2_layout.addWidget(self.stat_unsupported)
         row2_layout.addWidget(self.stat_size)
-        row2_layout.addStretch()
-        ctrl_layout.addLayout(row1_layout)
-        ctrl_layout.addLayout(row2_layout)
+        ctrl_layout.addLayout(self.toolbar_groups)
         root_layout.addWidget(control_panel)
-
-        filter_panel = QFrame()
-        filter_panel.setObjectName("filterPanel")
-        filter_panel_vbox = QVBoxLayout(filter_panel)
-        filter_panel_vbox.setContentsMargins(12, 8, 12, 8)
-        filter_panel_vbox.setSpacing(6)
 
         filter_row1 = QHBoxLayout()
         filter_row1.setContentsMargins(0, 0, 0, 0)
-        filter_row1.setSpacing(10)
+        filter_row1.setSpacing(4)
 
         self.search_input = QComboBox()
         self.search_input.setObjectName("searchComboBox")
         self.search_input.setEditable(True)
+        self.search_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.search_input.setMinimumWidth(110)
         self.search_input.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         search_edit = self.search_input.lineEdit()
-        search_edit.setPlaceholderText("Search by filename, name, rating, or tags...")
+        search_edit.setPlaceholderText("Search this library…")
+        search_edit.setToolTip("Search by filename, name, rating or tags (Ctrl+F)")
         search_edit.setClearButtonEnabled(True)
         search_edit.addAction(get_vector_icon('search', is_dark), QLineEdit.ActionPosition.LeadingPosition)
         search_edit.textChanged.connect(self._on_filter_changed)
@@ -10937,12 +9972,10 @@ class MediaTab(QWidget):
         self.exclude_input.setClearButtonEnabled(True)
         self.exclude_input.addAction(get_vector_icon('stop', is_dark), QLineEdit.ActionPosition.LeadingPosition)
         self.exclude_input.textChanged.connect(self._on_exclude_changed)
-        filter_row1.addWidget(self.exclude_input, 2)
 
         self.filter_result_count_label = QLabel("")
         self.filter_result_count_label.setObjectName("filterResultCount")
         self.filter_result_count_label.setVisible(False)
-        filter_row1.addWidget(self.filter_result_count_label)
 
         self.btn_advanced_filter = QPushButton("Filters")
         self.btn_advanced_filter.setObjectName("btnAdvancedFilter")
@@ -10953,30 +9986,40 @@ class MediaTab(QWidget):
         self.btn_advanced_filter.toggled.connect(lambda checked: self.advanced_filter_panel.setVisible(checked))
         filter_row1.addWidget(self.btn_advanced_filter)
 
-        filter_panel_vbox.addLayout(filter_row1)
+        self.toolbar_groups.addLayout(filter_row1, 1)
+        self.toolbar_groups.addLayout(row1_layout)
 
         self.filter_chips_container = QWidget()
         self.filter_chips_layout = QHBoxLayout(self.filter_chips_container)
         self.filter_chips_layout.setContentsMargins(0, 2, 0, 0)
         self.filter_chips_layout.setSpacing(6)
         self.filter_chips_container.setVisible(False)
-        filter_panel_vbox.addWidget(self.filter_chips_container)
-
-        root_layout.addWidget(filter_panel)
+        ctrl_layout.addWidget(self.filter_chips_container)
 
         
         self.advanced_filter_panel = QFrame()
         self.advanced_filter_panel.setObjectName("advancedFilterPanel")
         self.advanced_filter_panel.setVisible(False)
-        advanced_layout = QHBoxLayout(self.advanced_filter_panel)
-        advanced_layout.setContentsMargins(12, 8, 12, 8)
-        advanced_layout.setSpacing(12)
+        advanced_layout = QGridLayout(self.advanced_filter_panel)
+        advanced_layout.setContentsMargins(12, 8, 12, 10)
+        advanced_layout.setHorizontalSpacing(12)
+        advanced_layout.setVerticalSpacing(6)
+
+        def filter_field(row, col, title, *widgets):
+            label = QLabel(title)
+            label.setObjectName("libraryFieldLabel")
+            label.setBuddy(widgets[0])
+            advanced_layout.addWidget(label, row * 2, col)
+            field = QHBoxLayout()
+            field.setSpacing(4)
+            for widget in widgets:
+                field.addWidget(widget, 0 if isinstance(widget, QLabel) else 1)
+            advanced_layout.addLayout(field, row * 2 + 1, col)
         
         self.adv_res = QComboBox()
         self.adv_res.addItems(["All Resolutions", "8K (4320p+)", "4K (2160p)", "1440p", "1080p", "720p", "480p", "Below 480p"])
         self.adv_res.currentIndexChanged.connect(lambda: self._filter_timer.start())
-        advanced_layout.addWidget(QLabel("Resolution:"))
-        advanced_layout.addWidget(self.adv_res)
+        filter_field(0, 0, "Resolution", self.adv_res)
         
         self.adv_dur_min = QSpinBox()
         self.adv_dur_min.setRange(0, 99999)
@@ -10985,13 +10028,9 @@ class MediaTab(QWidget):
         self.adv_dur_max.setRange(0, 99999)
         self.adv_dur_max.setValue(0)
         self.adv_dur_max.valueChanged.connect(lambda: self._filter_timer.start())
-        advanced_layout.addWidget(QLabel("Duration (s):"))
-        advanced_layout.addWidget(self.adv_dur_min)
-        advanced_layout.addWidget(QLabel("-"))
-        advanced_layout.addWidget(self.adv_dur_max)
+        filter_field(0, 1, "Duration (seconds)", self.adv_dur_min, QLabel("–"), self.adv_dur_max)
 
         # Modified-date range — 'Any' sentinels sit at the min/max bounds
-        advanced_layout.addWidget(QLabel("Modified:"))
         self.adv_date_from = QDateEdit()
         self.adv_date_from.setCalendarPopup(True)
         self.adv_date_from.setDisplayFormat("yyyy-MM-dd")
@@ -11001,8 +10040,6 @@ class MediaTab(QWidget):
         self.adv_date_from.setSpecialValueText("Any")
         self.adv_date_from.setToolTip("Only show files modified on/after this date ('Any' disables)")
         self.adv_date_from.dateChanged.connect(lambda: self._filter_timer.start())
-        advanced_layout.addWidget(self.adv_date_from)
-        advanced_layout.addWidget(QLabel("\u2192"))
         self.adv_date_to = QDateEdit()
         self.adv_date_to.setCalendarPopup(True)
         self.adv_date_to.setDisplayFormat("yyyy-MM-dd")
@@ -11012,7 +10049,7 @@ class MediaTab(QWidget):
         self.adv_date_to.setSpecialValueText("Any")
         self.adv_date_to.setToolTip("Only show files modified on/before this date ('Any' disables)")
         self.adv_date_to.dateChanged.connect(lambda: self._filter_timer.start())
-        advanced_layout.addWidget(self.adv_date_to)
+        filter_field(0, 2, "Modified", self.adv_date_from, QLabel("–"), self.adv_date_to)
         
         self.adv_size_min = QDoubleSpinBox()
         self.adv_size_min.setRange(0, 99999)
@@ -11024,22 +10061,18 @@ class MediaTab(QWidget):
         self.adv_size_unit = QComboBox()
         self.adv_size_unit.addItems(["MB", "KB", "GB"])
         self.adv_size_unit.currentIndexChanged.connect(lambda: self._filter_timer.start())
-        advanced_layout.addWidget(QLabel("Size:"))
-        advanced_layout.addWidget(self.adv_size_min)
-        advanced_layout.addWidget(QLabel("-"))
-        advanced_layout.addWidget(self.adv_size_max)
-        advanced_layout.addWidget(self.adv_size_unit)
+        filter_field(1, 1, "File size", self.adv_size_min, QLabel("–"), self.adv_size_max, self.adv_size_unit)
         
         self.adv_rating = QComboBox()
         self.adv_rating.addItems(["All Ratings", "Unrated"] + [f"≥{i}" for i in range(1, 11)])
         self.adv_rating.currentIndexChanged.connect(lambda: self._filter_timer.start())
-        advanced_layout.addWidget(QLabel("Rating:"))
-        advanced_layout.addWidget(self.adv_rating)
+        filter_field(1, 0, "Rating", self.adv_rating)
         
-        self.btn_clear_adv = QPushButton("Clear")
+        self.btn_clear_adv = QPushButton("Reset filters")
+        self.btn_clear_adv.setToolTip("Reset rating, resolution, duration, size and modified date")
         self.btn_clear_adv.clicked.connect(self._clear_advanced_filters)
-        advanced_layout.addWidget(self.btn_clear_adv)
-        advanced_layout.addStretch()
+        filter_field(1, 2, "Excluded filenames", self.exclude_input)
+        advanced_layout.addWidget(self.btn_clear_adv, 4, 2, Qt.AlignmentFlag.AlignRight)
         
         root_layout.addWidget(self.advanced_filter_panel)
         self.table = QTableWidget()
@@ -11051,7 +10084,8 @@ class MediaTab(QWidget):
         elif self.media_type == 'pdf':
             self.table.setColumnHidden(self.COL_DURATION, True)
             self.table.setColumnHidden(self.COL_RESOLUTION, True)
-        self.table.setAlternatingRowColors(False)
+        self.table.setObjectName("libraryTable")
+        self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.verticalHeader().setVisible(False)
@@ -11065,21 +10099,22 @@ class MediaTab(QWidget):
         header.setSectionResizeMode(self.COL_STATUS, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(self.COL_STATUS, 90)
         header.setSectionResizeMode(self.COL_FILENAME, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(self.COL_FILENAME, 300)
+        self.table.setColumnWidth(self.COL_FILENAME, 230)
         header.setSectionResizeMode(self.COL_SIZE, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.COL_SIZE, 95)
+        self.table.setColumnWidth(self.COL_SIZE, 80)
         header.setSectionResizeMode(self.COL_RESOLUTION, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.COL_RESOLUTION, 110)
+        self.table.setColumnWidth(self.COL_RESOLUTION, 94)
         header.setSectionResizeMode(self.COL_DURATION, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.COL_DURATION, 120)
+        self.table.setColumnWidth(self.COL_DURATION, 95)
         header.setSectionResizeMode(self.COL_ARTIST, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.COL_ARTIST, 160)
+        self.table.setColumnWidth(self.COL_ARTIST, 130)
         header.setSectionResizeMode(self.COL_RATING, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(self.COL_RATING, 80)
         header.setSectionResizeMode(self.COL_TAGS, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(self.COL_TAGS, 180)
         header.setSectionResizeMode(self.COL_PREVIEW, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(self.COL_PREVIEW, 300)
+        self.table.setColumnWidth(self.COL_PREVIEW, 220)
+        header.moveSection(header.visualIndex(self.COL_PREVIEW), header.visualIndex(self.COL_FILENAME) + 1)
         header.setSectionResizeMode(self.COL_DATE_MOD, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(self.COL_DATE_MOD, 140)
         header.setSectionResizeMode(self.COL_DATE_CREATED, QHeaderView.ResizeMode.Interactive)
@@ -11114,7 +10149,9 @@ class MediaTab(QWidget):
         self.grid_view.setViewMode(QListWidget.ViewMode.IconMode)
         self.grid_view.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.grid_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.grid_view.setSpacing(16)
+        self.grid_view.setObjectName("libraryGrid")
+        self.grid_view.setSpacing(6)
+        self.grid_view.setMovement(QListWidget.Movement.Static)
         # Thumbnail box width — Appearance slider adjusts; drives table rows,
         # grid icons and worker-generated pixmaps alike.
         self.thumb_size = 130
@@ -11129,7 +10166,6 @@ class MediaTab(QWidget):
         self.grid_view.setMouseTracking(True)
         self.grid_view.viewport().installEventFilter(self)
         self.view_stack.addWidget(self.grid_view)
-        # Nebula: page 2 = beginner empty state (title + glowing Add Folder CTA)
         self.empty_state = EmptyStateWidget(self.media_type, self)
         self.view_stack.addWidget(self.empty_state)
         self.view_stack.setCurrentIndex(2)
@@ -11151,8 +10187,8 @@ class MediaTab(QWidget):
 
         # Drop shadow for elevated floating card look
         self._panel_shadow = QGraphicsDropShadowEffect(self.side_panel)
-        self._panel_shadow.setBlurRadius(26)
-        self._panel_shadow.setOffset(-4, 2)
+        self._panel_shadow.setBlurRadius(12)
+        self._panel_shadow.setOffset(-2, 1)
         self._update_shadow_color()
         self.side_panel.setGraphicsEffect(self._panel_shadow)
 
@@ -11172,27 +10208,34 @@ class MediaTab(QWidget):
         # Live selection summary ("N selected · size") for quick bulk sanity
         self.sel_stats_label = QLabel("")
         self.sel_stats_label.setObjectName("folderPathLabel")
-        self.btn_undo = QPushButton("Undo Last")
+        self.btn_undo = QPushButton("")
+        self.btn_undo.setToolTip("Undo last rename (Ctrl+Z)")
+        self.btn_undo.setAccessibleName("Undo last rename")
         self.btn_undo.setObjectName("btnUndo")
         self.btn_undo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_undo.clicked.connect(self._on_undo_rename)
         self.btn_undo.setEnabled(False)
         self.btn_undo.setIconSize(QSize(16, 16))
-        self.btn_redo = QPushButton("Redo Last")
+        self.btn_redo = QPushButton("")
+        self.btn_redo.setToolTip("Redo last rename (Ctrl+Y)")
+        self.btn_redo.setAccessibleName("Redo last rename")
         self.btn_redo.setObjectName("btnRedo")
         self.btn_redo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_redo.clicked.connect(self._on_redo_rename)
         self.btn_redo.setEnabled(False)
         self.btn_redo.setIconSize(QSize(16, 16))
-        bottom_row1.addWidget(self.status_label)
-        bottom_row1.addStretch()
+        bottom_row1.addLayout(row2_layout)
+        bottom_row1.addWidget(self.filter_result_count_label)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bottom_row1.addWidget(self.status_label, 1)
         bottom_row1.addWidget(self.sel_stats_label)
-        bottom_row1.addWidget(self.btn_undo)
-        bottom_row1.addWidget(self.btn_redo)
-        bottom_row2 = QHBoxLayout()
-        bottom_row2.setContentsMargins(0, 0, 0, 0)
-        bottom_row2.setSpacing(8)
-        self.btn_find_dupes = QPushButton("Find Dupes")
+        self.file_actions = QFrame()
+        self.file_actions.setObjectName("libraryActionBar")
+        bottom_row2 = QHBoxLayout(self.file_actions)
+        bottom_row2.setContentsMargins(6, 5, 6, 5)
+        bottom_row2.setSpacing(4)
+        self.btn_find_dupes = QPushButton("Duplicates")
         self.btn_find_dupes.setObjectName("btnFindDuplicates")
         self.btn_find_dupes.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_find_dupes.setEnabled(False)
@@ -11207,14 +10250,15 @@ class MediaTab(QWidget):
         action_visual.triggered.connect(self._find_visual_duplicates)
         self.dupe_menu.addAction(action_visual)
         self.btn_find_dupes.setMenu(self.dupe_menu)
-        self.btn_batch_edit = QPushButton("Batch Edit")
+        self.btn_batch_edit = QPushButton("Edit")
         self.btn_batch_edit.setObjectName("btnBatchEdit")
         self.btn_batch_edit.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_batch_edit.clicked.connect(self._on_batch_edit)
         self.btn_batch_edit.setEnabled(False)
         self.btn_batch_edit.setToolTip("Bulk-edit Name/Rating for selected files")
         self.btn_batch_edit.setIconSize(QSize(16, 16))
-        self.btn_batch_tag = QPushButton("Batch Tag")
+        self.btn_batch_tag = QPushButton("Tag")
+        self.btn_batch_tag.setToolTip("Apply tags to selected files")
         self.btn_batch_tag.setObjectName("btnBatchTag")
         self.btn_batch_tag.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_batch_tag.clicked.connect(self._on_batch_tag)
@@ -11234,7 +10278,7 @@ class MediaTab(QWidget):
         self.btn_delete.setEnabled(False)
         self.btn_delete.setToolTip("Send selected files to the Recycle Bin")
         self.btn_delete.setIconSize(QSize(16, 16))
-        self.btn_process = QPushButton("Process All")
+        self.btn_process = QPushButton("Rename files")
         self.btn_process.setObjectName("btnProcessAll")
         self.btn_process.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_process.setEnabled(False)
@@ -11249,18 +10293,21 @@ class MediaTab(QWidget):
         self.btn_relocate.setIcon(get_vector_icon('relocate', is_dark))
         self.btn_delete.setIcon(get_vector_icon('delete', is_dark))
         self.btn_process.setIcon(get_vector_icon('process', is_dark))
-        # Cluster 1: File Operations
-        bottom_row2.addWidget(self.btn_find_dupes)
+        bottom_row2.addWidget(self.btn_undo)
+        bottom_row2.addWidget(self.btn_redo)
+        bottom_row2.addWidget(_make_toolbar_divider())
         bottom_row2.addWidget(self.btn_batch_edit)
         bottom_row2.addWidget(self.btn_batch_tag)
         bottom_row2.addWidget(self.btn_relocate)
         bottom_row2.addWidget(self.btn_delete)
         bottom_row2.addWidget(_make_toolbar_divider())
+        bottom_row2.addWidget(self.btn_find_dupes)
         bottom_row2.addStretch()
-        # Cluster 2: Primary CTA
         bottom_row2.addWidget(self.btn_process)
+        self.file_actions.setVisible(False)
+        self.view_stack.currentChanged.connect(lambda index: self.file_actions.setVisible(index != 2))
+        bottom_layout.addWidget(self.file_actions)
         bottom_layout.addLayout(bottom_row1)
-        bottom_layout.addLayout(bottom_row2)
         root_layout.addLayout(bottom_layout)
         if self.media_type == 'audio':
             self.audio_player_bar = AudioPlayerBar(self)
@@ -11268,46 +10315,33 @@ class MediaTab(QWidget):
 
     def _make_stat_card(self, value: str, label: str) -> QFrame:
         card = QFrame()
-        card.setObjectName("statsPanel")
-        card.setMinimumWidth(125)
-        card.setMinimumHeight(48)
-        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.MinimumExpanding)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 5, 12, 5)
-        layout.setSpacing(2)
+        card.setObjectName("libraryMetric")
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
         val = QLabel(value)
-        val.setObjectName("statValue")
+        val.setObjectName("libraryMetricValue")
         val.setAlignment(Qt.AlignmentFlag.AlignLeft)
         lbl = QLabel(label)
-        lbl.setObjectName("statLabel")
+        lbl.setObjectName("libraryFieldLabel")
         lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(val)
         layout.addWidget(lbl)
+        layout.addWidget(val)
         card._value_label = val
         return card
 
     def _style_rating_combo(self, combo: QComboBox, text: str):
         is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark'
-        if text in ["1", "2", "3"]:
-            if is_dark:
-                combo.setStyleSheet("QComboBox { background-color: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 6px; color: #f87171; font-weight: bold; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #f87171; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-            else:
-                combo.setStyleSheet("QComboBox { background-color: rgba(239, 68, 68, 0.10); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; color: #dc2626; font-weight: bold; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #dc2626; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-        elif text in ["4", "5", "6", "7"]:
-            if is_dark:
-                combo.setStyleSheet("QComboBox { background-color: rgba(234, 179, 8, 0.15); border: 1px solid rgba(234, 179, 8, 0.4); border-radius: 6px; color: #facc15; font-weight: bold; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #facc15; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-            else:
-                combo.setStyleSheet("QComboBox { background-color: rgba(234, 179, 8, 0.10); border: 1px solid rgba(234, 179, 8, 0.3); border-radius: 6px; color: #b45309; font-weight: bold; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #b45309; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-        elif text in ["8", "9", "10"]:
-            if is_dark:
-                combo.setStyleSheet("QComboBox { background-color: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.4); border-radius: 6px; color: #34d399; font-weight: bold; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #34d399; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-            else:
-                combo.setStyleSheet("QComboBox { background-color: rgba(16, 185, 129, 0.10); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 6px; color: #059669; font-weight: bold; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #059669; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-        else:
-            if is_dark:
-                combo.setStyleSheet("QComboBox { background-color: rgba(45, 40, 90, 0.5); border: 1px solid rgba(167, 139, 250, 0.2); border-radius: 6px; color: #9ca3af; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #a78bfa; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
-            else:
-                combo.setStyleSheet("QComboBox { background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; color: #64748b; padding-left: 8px; } QComboBox::drop-down { border: none; width: 16px; } QComboBox::down-arrow { border-top: 4px solid #6366f1; border-left: 3px solid transparent; border-right: 3px solid transparent; }")
+        tokens = studio_theme.colors(is_dark)
+        tone = "muted"
+        if text.isdecimal():
+            rating = Decimal(text)
+            tone = "danger" if rating <= 3 else "warning" if rating <= 7 else "success"
+        combo.setStyleSheet(
+            f"QComboBox {{ color: {tokens[tone]}; background: transparent;"
+            " border: 1px solid transparent; border-radius: 3px; padding: 3px 6px; }"
+            f"QComboBox:hover, QComboBox:focus {{ border-color: {tokens['line']}; }}"
+        )
 
     def _on_search_return_pressed(self):
         query = self.search_input.currentText().strip()
@@ -11513,7 +10547,7 @@ class MediaTab(QWidget):
             if len(chips) > 1:
                 clear_all_btn = QPushButton("Clear all")
                 clear_all_btn.setProperty("class", "filter-chip")
-                clear_all_btn.setStyleSheet("font-weight: 600; color: #a78bfa;")
+                clear_all_btn.setAccessibleName("Clear all filters")
                 clear_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 clear_all_btn.setFixedHeight(24)
                 def on_clear_all():
@@ -11768,11 +10802,9 @@ class MediaTab(QWidget):
         if checked:
             self._known_files = {os.path.normcase(os.path.normpath(info.filepath)): info.filepath for info in self.media_infos}
             self._watch_timer.start(3000)
-            apply_glow(self.btn_watch, getattr(self.window(), 'theme_accent2', None) or Nebula.ACCENT2, 16, 140)  # "live" glow (theme accent)
             self._show_toast(f"Watching {len(self.directories)} folder(s)...", 'success')
         else:
             self._watch_timer.stop()
-            apply_glow(self.btn_watch, None)
             self._show_toast("Watch folder disabled.", 'info')
 
     def _check_for_changes(self):
@@ -12214,7 +11246,6 @@ class MediaTab(QWidget):
                 self.btn_watch.blockSignals(True)
                 self.btn_watch.setChecked(False)
                 self.btn_watch.blockSignals(False)
-                apply_glow(self.btn_watch, None)
         if hasattr(self, '_watch_flush_timer') and self._watch_flush_timer.isActive():
             self._watch_flush_timer.stop()
         self._pending_watch_infos = []
@@ -12504,7 +11535,7 @@ class MediaTab(QWidget):
         pw, ph = self._thumb_dims()
         is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark'
         placeholder_pix = QPixmap(pw, ph)
-        placeholder_pix.fill(QColor("#1e1b4b" if is_dark else "#f1f5f9"))
+        placeholder_pix.fill(self.palette().alternateBase().color())
         type_icon_map = {'video': 'play', 'audio': 'audio', 'pdf': 'info', 'image': 'preview'}
         icon_name = type_icon_map.get(info.media_type, 'preview')
         icon_sz = min(pw, ph) // 2
@@ -12550,14 +11581,13 @@ class MediaTab(QWidget):
         self.table.setItem(row, self.COL_STATUS, status_item)
         
         meta_font = QFont(BASE_FONT_FAMILY, 9, QFont.Weight.Light)
-        bold_meta_font = QFont(BASE_FONT_FAMILY, 9, QFont.Weight.Bold)
-        mono_meta_font = _mono_font(9, True)  # Nebula: aligned digits in data columns
+        mono_meta_font = _mono_font(9, False)
         
         fname_item = NumericTableWidgetItem(info.filename)
         fname_item.setData(Qt.ItemDataRole.UserRole, info)
         fname_item.setToolTip(info.filepath)
         fname_item.setFont(QFont(BASE_FONT_FAMILY, 10, QFont.Weight.Bold))
-        fname_item.setForeground(QColor("#c4b5fd") if is_dark else QColor("#1e3a8a"))
+        fname_item.setForeground(self.palette().text().color())
         fname_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.setItem(row, self.COL_FILENAME, fname_item)
         
@@ -12623,7 +11653,7 @@ class MediaTab(QWidget):
             artist_item.setFlags(artist_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row, self.COL_ARTIST, artist_item)
             
-            rating_item = NumericTableWidgetItem(rating_value, sort_key=int(rating_value) if rating_value.isdigit() else 0)
+            rating_item = NumericTableWidgetItem(rating_value, sort_key=Decimal(rating_value) if rating_value.isdecimal() else 0)
             rating_item.setFont(meta_font)
             rating_item.setForeground(text_color)
             rating_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -12854,15 +11884,12 @@ class MediaTab(QWidget):
         if not hasattr(info, 'parsed_artist'):
             info.parsed_artist, info.parsed_rating = parse_naming_format(info.filename, getattr(info, 'media_type', None))
             
-        # Lazy Thumbnail Generation (per-tab tracking so smart folder tabs get thumbs)
-        q = info.__dict__.setdefault('thumb_queued_tabs', set())
-        if id(self) not in q:
-            q.add(id(self))
-            thumb_label = self.table.cellWidget(row, self.COL_THUMB)
-            if thumb_label and thumb_label.objectName() == "thumbnailLabel":
-                self._generate_thumbnail_async(row, info, thumb_label)
-                if hasattr(thumb_label, 'start_shimmer'):
-                    thumb_label.start_shimmer()
+        thumb_label = self.table.cellWidget(row, self.COL_THUMB)
+        if thumb_label and thumb_label.objectName() == "thumbnailLabel" and not thumb_label.property("thumbnailQueued"):
+            thumb_label.setProperty("thumbnailQueued", True)
+            self._generate_thumbnail_async(row, info, thumb_label)
+            if hasattr(thumb_label, 'start_shimmer'):
+                thumb_label.start_shimmer()
                 
 
         # Artist widget
@@ -12938,6 +11965,7 @@ class MediaTab(QWidget):
                 self.table.setRowHeight(row, h + 8)
                 wdg = self.table.cellWidget(row, self.COL_THUMB)
                 if isinstance(wdg, QLabel) and wdg.objectName() == "thumbnailLabel":
+                    wdg.setProperty("thumbnailQueued", False)
                     wdg.setFixedSize(w, h)
                     if wdg.pixmap() is not None and not wdg.pixmap().isNull():
                         # Reset to placeholder; _load_visible_widgets() will
@@ -12946,10 +11974,6 @@ class MediaTab(QWidget):
                         wdg.setPixmap(QPixmap())
                         if emoji:
                             wdg.setText(emoji)
-                info = self._get_row_info(row)
-                if info is not None:
-                    getattr(info, 'thumb_queued_tabs', set()).discard(id(self))
-                    info.thumb_queued = False
         finally:
             self.table.setSortingEnabled(was_sorting)
         self._load_visible_widgets()
@@ -12982,7 +12006,7 @@ class MediaTab(QWidget):
                     was_sorting = self.table.isSortingEnabled()
                     self.table.setSortingEnabled(False)
                     rating_item.setText(text)
-                    rating_item.sort_key = int(text) if text.isdigit() else 0
+                    rating_item.sort_key = Decimal(text) if text.isdecimal() else 0
                     self.table.setSortingEnabled(was_sorting)
                 main_win = self.window()
                 if main_win and hasattr(main_win, '_debounced_save_state'):
@@ -13258,7 +12282,7 @@ class MediaTab(QWidget):
                 rating_item = self.table.item(row, self.COL_RATING)
                 if rating_item:
                     rating_item.setText(rating_text)
-                    rating_item.sort_key = int(rating_text) if rating_text.isdigit() else 0
+                    rating_item.sort_key = Decimal(rating_text) if rating_text.isdecimal() else 0
             preview_item = self.table.item(row, self.COL_PREVIEW)
             if not preview_item: return
             
@@ -13464,7 +12488,7 @@ class MediaTab(QWidget):
                     rating_item = self.table.item(row, self.COL_RATING)
                     if rating_item:
                         rating_item.setText(rating)
-                        rating_item.sort_key = int(rating) if rating.isdigit() else 0
+                        rating_item.sort_key = Decimal(rating) if rating.isdecimal() else 0
                     rating_widget = self.table.cellWidget(row, self.COL_RATING)
                     if rating_widget:
                         idx = rating_widget.findText(rating)
@@ -14359,7 +13383,7 @@ class MediaTab(QWidget):
                 rating_item = self.table.item(r, self.COL_RATING)
                 if rating_item:
                     rating_item.setText(rating)
-                    rating_item.sort_key = int(rating) if rating.isdigit() else 0
+                    rating_item.sort_key = Decimal(rating) if rating.isdecimal() else 0
                 self._update_row_preview(r, refresh_stats=False)
         finally:
             self.table.setSortingEnabled(was_sorting)
@@ -14862,7 +13886,7 @@ class MediaTab(QWidget):
             rating_item = self.table.item(row, self.COL_RATING)
             if rating_item:
                 rating_item.setText(rating)
-                rating_item.sort_key = int(rating) if rating.isdigit() else 0
+                rating_item.sort_key = Decimal(rating) if rating.isdecimal() else 0
             rating_widget = self.table.cellWidget(row, self.COL_RATING)
             if rating_widget:
                 idx = rating_widget.findText(rating)
@@ -15123,9 +14147,12 @@ class MediaTab(QWidget):
         else:
             self.view_stack.setCurrentIndex(0)
         if checked:
-            self.btn_view_mode.setText("List View")
+            self.btn_view_mode.setIcon(get_vector_icon("list", self.window().palette().window().color().lightness() < 128))
         else:
-            self.btn_view_mode.setText("Grid View")
+            self.btn_view_mode.setIcon(get_vector_icon("grid", self.window().palette().window().color().lightness() < 128))
+        action = "Switch to list view" if checked else "Switch to grid view"
+        self.btn_view_mode.setToolTip(action)
+        self.btn_view_mode.setAccessibleName(action)
 
     def _update_theme_styling(self, is_dark: bool):
         if hasattr(self, 'audio_player_bar') and self.audio_player_bar:
@@ -15136,31 +14163,6 @@ class MediaTab(QWidget):
             cb = self.table.cellWidget(row, self.COL_RATING)
             if cb and isinstance(cb, QComboBox):
                 self._style_rating_combo(cb, cb.currentText())
-        if hasattr(self, 'no_preview_label') and self.no_preview_label:
-            if is_dark:
-                self.no_preview_label.setStyleSheet("color: #7c7c9a; font-size: 12px; background: rgba(10, 10, 20, 0.4); border-radius: 8px;")
-            else:
-                self.no_preview_label.setStyleSheet("color: #64748b; font-size: 12px; background: rgba(0, 0, 0, 0.04); border: 1px dashed #cbd5e1; border-radius: 8px;")
-        accent = getattr(self.window(), 'theme_accent', None) or ('#a78bfa' if is_dark else '#4338ca')
-        if hasattr(self, 'preview_title') and self.preview_title:
-            self.preview_title.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {accent};")
-        if hasattr(self, 'stats_title') and self.stats_title:
-            self.stats_title.setStyleSheet(f"font-weight: bold; font-size: 13px; color: {accent};")
-        if hasattr(self, 'stats_scroll') and self.stats_scroll:
-            sb_color = "rgba(167, 139, 250, 0.45)" if is_dark else "#94a3b8"
-            sb_hover = "rgba(167, 139, 250, 0.75)" if is_dark else "#64748b"
-            self.stats_scroll.setStyleSheet(f"""
-                QScrollArea {{ background: transparent; border: none; }}
-                QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0px; }}
-                QScrollBar::handle:vertical {{ background: {sb_color}; border-radius: 4px; min-height: 36px; }}
-                QScrollBar::handle:vertical:hover {{ background: {sb_hover}; }}
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
-                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-            """)
-        dim_color = "#7c7c9a" if is_dark else "#64748b"
-        if hasattr(self, '_insp_sublabels'):
-            for lbl in self._insp_sublabels:
-                lbl.setStyleSheet(f"color: {dim_color}; font-size: 11px;")
 
     def _update_shadow_color(self):
         if not hasattr(self, '_panel_shadow') or not self._panel_shadow:
@@ -15328,7 +14330,7 @@ class MediaTab(QWidget):
 
         header_layout = QHBoxLayout()
         self.stats_title = QLabel("Library Statistics")
-        self.stats_title.setStyleSheet("font-weight: bold; font-size: 13px; color: #a78bfa;")
+        self.stats_title.setObjectName("panelTitle")
         header_layout.addWidget(self.stats_title)
         header_layout.addStretch()
         
@@ -15343,23 +14345,12 @@ class MediaTab(QWidget):
         header_layout.addWidget(self.btn_close_stats)
         layout.addLayout(header_layout)
 
-        sb_color = "rgba(167, 139, 250, 0.45)" if is_dark else "#94a3b8"
-        sb_hover = "rgba(167, 139, 250, 0.75)" if is_dark else "#64748b"
         self.stats_scroll = QScrollArea()
         self.stats_scroll.setWidgetResizable(True)
         self.stats_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.stats_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.stats_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.stats_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.stats_scroll.setStyleSheet(f"""
-            QScrollArea {{ background: transparent; border: none; }}
-            QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0px; }}
-            QScrollBar::handle:vertical {{ background: {sb_color}; border-radius: 4px; min-height: 36px; }}
-            QScrollBar::handle:vertical:hover {{ background: {sb_hover}; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-        """)
-        
         self.stats_content = QWidget()
         self.stats_layout = QVBoxLayout(self.stats_content)
         self.stats_layout.setContentsMargins(0, 0, 6, 0)
@@ -15524,7 +14515,7 @@ class MediaTab(QWidget):
         preview_layout.setSpacing(10)
         header_layout = QHBoxLayout()
         self.preview_title = QLabel("Inspector")
-        self.preview_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #a78bfa;")
+        self.preview_title.setObjectName("panelTitle")
         self.preview_title.setWordWrap(True)
         self.btn_close_preview = QPushButton("")
         self.btn_close_preview.setObjectName("btnClosePreview")
@@ -15559,7 +14550,7 @@ class MediaTab(QWidget):
         self.video_widget.setStyleSheet("background: rgba(10, 10, 20, 0.6); border-radius: 8px;")
         self.no_preview_label = QLabel("Select a file to inspect")
         self.no_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.no_preview_label.setStyleSheet("color: #7c7c9a; font-size: 12px; background: rgba(10, 10, 20, 0.4); border-radius: 8px;")
+        self.no_preview_label.setObjectName("inspectorPlaceholder")
         self.preview_stack.addWidget(self.preview_image)
         self.preview_stack.addWidget(self.video_widget)
         self.preview_stack.addWidget(self.no_preview_label)
@@ -15615,27 +14606,27 @@ class MediaTab(QWidget):
         meta_grid.setVerticalSpacing(4)
         
         lbl_fmt = QLabel("Format:")
-        lbl_fmt.setStyleSheet("color: #7c7c9a; font-size: 11px;")
+        lbl_fmt.setObjectName("libraryFieldLabel")
         self.insp_format = QLabel("—")
         self.insp_format.setStyleSheet("font-weight: 600; font-size: 11px;")
         
         lbl_res = QLabel("Resolution:")
-        lbl_res.setStyleSheet("color: #7c7c9a; font-size: 11px;")
+        lbl_res.setObjectName("libraryFieldLabel")
         self.insp_res = QLabel("—")
         self.insp_res.setStyleSheet("font-weight: 600; font-size: 11px;")
         
         lbl_dur = QLabel("Duration:")
-        lbl_dur.setStyleSheet("color: #7c7c9a; font-size: 11px;")
+        lbl_dur.setObjectName("libraryFieldLabel")
         self.insp_dur = QLabel("—")
         self.insp_dur.setStyleSheet("font-weight: 600; font-size: 11px;")
         
         lbl_sz = QLabel("Size:")
-        lbl_sz.setStyleSheet("color: #7c7c9a; font-size: 11px;")
+        lbl_sz.setObjectName("libraryFieldLabel")
         self.insp_size = QLabel("—")
         self.insp_size.setStyleSheet("font-weight: 600; font-size: 11px;")
         
         lbl_mod = QLabel("Modified:")
-        lbl_mod.setStyleSheet("color: #7c7c9a; font-size: 11px;")
+        lbl_mod.setObjectName("libraryFieldLabel")
         self.insp_mtime = QLabel("—")
         self.insp_mtime.setStyleSheet("font-weight: 600; font-size: 11px;")
         
@@ -15924,7 +14915,7 @@ class MediaTab(QWidget):
             placeholder_pix = QPixmap(290, 220)
             main_win = self.window()
             is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark'
-            placeholder_pix.fill(QColor("#1e1b4b" if is_dark else "#f1f5f9"))
+            placeholder_pix.fill(self.palette().alternateBase().color())
             audio_icon = get_vector_icon('audio', is_dark)
             icon_px = audio_icon.pixmap(64, 64)
             with QPainter(placeholder_pix) as painter:
@@ -16078,17 +15069,13 @@ class MediaTab(QWidget):
                         ready_count += 1
             is_ready = ready_count > 0
             self.btn_process.setEnabled(is_ready)
-            if is_ready:
-                apply_glow(self.btn_process, getattr(self.window(), 'theme_accent', None) or Nebula.ACCENT, 20, 100)
-            else:
-                apply_glow(self.btn_process, None)
             self._stats_dirty = False
 
     def _update_row_colors(self):
         main_win = self.window()
         is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark'
         ui_scale = getattr(main_win, 'ui_scale', 1.0) or 1.0
-        bold_meta_font = _mono_font(max(7, int(round(9 * ui_scale))), True)
+        bold_meta_font = _mono_font(max(7, int(round(9 * ui_scale))), False)
         fname_font = QFont(BASE_FONT_FAMILY, max(8, int(round(10 * ui_scale))), QFont.Weight.Bold)
         preview_bold_font = QFont(BASE_FONT_FAMILY, max(8, int(round(10 * ui_scale))), QFont.Weight.Bold)
         preview_norm_font = QFont(BASE_FONT_FAMILY, max(8, int(round(10 * ui_scale))), QFont.Weight.Normal)
@@ -16097,7 +15084,7 @@ class MediaTab(QWidget):
             fname_item = self.table.item(row, self.COL_FILENAME)
             if fname_item:
                 fname_item.setFont(fname_font)
-                fname_item.setForeground(QColor("#c4b5fd") if is_dark else QColor("#1e3a8a"))
+                fname_item.setForeground(self.palette().text().color())
             for col in (self.COL_SIZE, self.COL_DURATION, self.COL_DATE_MOD, self.COL_DATE_CREATED):
                 item = self.table.item(row, col)
                 if item:
@@ -16185,82 +15172,6 @@ class MediaTab(QWidget):
 
 # ─── Main App Window ─────────────────────────────────────────────────────────
 
-class NebulaProgressBar(QProgressBar):
-    """Gradient progress bar with an animated shimmer sweep (cyan → violet).
-
-    Animations stop while hidden and are disabled under reduced-motion.
-    """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._shimmer_pos = 0.0
-        self._anim = QTimer(self)
-        self._anim.setInterval(40)
-        self._anim.timeout.connect(self._tick)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        w = self.window()
-        reduced = bool(getattr(w, 'reduced_motion', False)) if w is not None else False
-        if not reduced:
-            self._anim.start()
-
-    def hideEvent(self, event):
-        super().hideEvent(event)
-        self._anim.stop()
-
-    def _tick(self):
-        # Reduced-motion may be toggled while the bar is visible — honor it
-        # immediately instead of waiting for the next showEvent.
-        w = self.window()
-        if w is not None and bool(getattr(w, 'reduced_motion', False)):
-            self._anim.stop()
-            return
-        self._shimmer_pos = (self._shimmer_pos + 0.03) % 1.2
-        self.update()
-
-    def paintEvent(self, event):
-        w = self.window()
-        is_dark = True
-        if w is not None and hasattr(w, 'current_theme'):
-            is_dark = (w.current_theme == 'dark')
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect().adjusted(2, 2, -2, -2))
-        h = rect.height()
-        painter.setPen(Qt.PenStyle.NoPen)
-        track = QColor("#16132E") if is_dark else QColor("#E2E8F0")
-        painter.setBrush(track)
-        painter.drawRoundedRect(rect, h / 2, h / 2)
-        lo, hi = self.minimum(), self.maximum()
-        if hi > lo:
-            frac = max(0.0, min(1.0, (self.value() - lo) / (hi - lo)))
-            if frac > 0.0:
-                fill_w = rect.width() * frac
-                # Theme accents (cyan→violet on Dark; per-theme on new skins)
-                _acc = getattr(w, 'theme_accent', None)
-                _acc2 = getattr(w, 'theme_accent2', None)
-                fill = QLinearGradient(rect.left(), 0.0, rect.left() + max(fill_w, h), 0.0)
-                fill.setColorAt(0.0, QColor(_acc2 or "#22D3EE"))
-                fill.setColorAt(1.0, QColor(_acc or "#8B5CF6"))
-                painter.setBrush(QBrush(fill))
-                painter.drawRoundedRect(QRectF(rect.left(), rect.top(), max(fill_w, h), h), h / 2, h / 2)
-                if self._anim.isActive():
-                    sweep = rect.width() * 0.15
-                    x = rect.left() - sweep + self._shimmer_pos * (rect.width() + sweep)
-                    painter.setClipRect(QRectF(rect.left(), rect.top(), fill_w, h))
-                    shine = QLinearGradient(x, 0.0, x + sweep, 0.0)
-                    shine.setColorAt(0.0, QColor(255, 255, 255, 0))
-                    shine.setColorAt(0.5, QColor(255, 255, 255, 70))
-                    shine.setColorAt(1.0, QColor(255, 255, 255, 0))
-                    painter.setBrush(QBrush(shine))
-                    painter.drawRoundedRect(QRectF(rect.left(), rect.top(), max(fill_w, h), h), h / 2, h / 2)
-                    painter.setClipping(False)
-        if self.isTextVisible():
-            painter.setPen(QColor("#ECECF4") if is_dark else QColor("#0F172A"))
-            painter.setFont(self.font())
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
-        painter.end()
 
 
 def prune_native_players(main_win):
@@ -16327,7 +15238,7 @@ class SettingsResizeHandle(QWidget):
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             is_dark = getattr(self.main_win, 'current_theme', 'dark') == 'dark'
-            color = QColor(167, 139, 250, 160) if is_dark else QColor(99, 102, 241, 140)
+            color = self.palette().link().color()
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             h = min(48, max(24, int(self.height() * 0.15)))
@@ -16372,7 +15283,7 @@ class SettingsResizeHandle(QWidget):
 class MediaFlowWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MediaFlow — Multimedia Manager & Renamer")
+        self.setWindowTitle("MediaFlow")
         self.setMinimumSize(1200, 700)
         self.resize(1380, 860)
         self._settings_visible = False
@@ -16440,164 +15351,166 @@ class MediaFlowWindow(QMainWindow):
         main_layout.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(206)
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 20, 0, 16)
-        sidebar_layout.setSpacing(6)
-        logo_label = QLabel()
-        logo_pix = QPixmap(get_resource_path("logo.png"))
-        if not logo_pix.isNull(): logo_label.setPixmap(logo_pix.scaled(100, 100, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sidebar_layout.addWidget(logo_label)
-        title_label = QLabel("MEDIAFLOW")
+        sidebar_layout.setContentsMargins(12, 22, 12, 12)
+        sidebar_layout.setSpacing(3)
+
+        brand = QHBoxLayout()
+        brand.setContentsMargins(8, 0, 0, 0)
+        brand.setSpacing(9)
+        logo = QLabel()
+        logo.setPixmap(QIcon(get_resource_path("logo.png")).pixmap(31, 31))
+        title_label = QLabel("MediaFlow")
         title_label.setObjectName("titleLabel")
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle_label = QLabel("Multimedia Manager")
-        subtitle_label.setObjectName("subtitleLabel")
-        subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sidebar_layout.addWidget(title_label)
-        sidebar_layout.addWidget(subtitle_label)
-        sidebar_layout.addSpacing(16)
-        self.btn_nav_videos = QPushButton("Videos")
-        self.btn_nav_videos.setObjectName("navButton")
-        self.btn_nav_videos.setProperty("active", True)
-        self.btn_nav_videos.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_nav_videos.clicked.connect(lambda: self._switch_page(0))
-        self.btn_nav_videos.setIconSize(QSize(18, 18))
-        self.btn_nav_images = QPushButton("Images")
-        self.btn_nav_images.setObjectName("navButton")
-        self.btn_nav_images.setProperty("active", False)
-        self.btn_nav_images.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_nav_images.clicked.connect(lambda: self._switch_page(1))
-        self.btn_nav_images.setIconSize(QSize(18, 18))
-        self.btn_nav_audio = QPushButton("Audio")
-        self.btn_nav_audio.setObjectName("navButton")
-        self.btn_nav_audio.setProperty("active", False)
-        self.btn_nav_audio.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_nav_audio.clicked.connect(lambda: self._switch_page(2))
-        self.btn_nav_audio.setIconSize(QSize(18, 18))
-        self.btn_nav_pdfs = QPushButton("PDFs")
-        self.btn_nav_pdfs.setObjectName("navButton")
-        self.btn_nav_pdfs.setProperty("active", False)
-        self.btn_nav_pdfs.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_nav_pdfs.clicked.connect(lambda: self._switch_page(3))
-        self.btn_nav_pdfs.setIconSize(QSize(18, 18))
-        sidebar_layout.addWidget(self.btn_nav_videos)
-        sidebar_layout.addWidget(self.btn_nav_images)
-        sidebar_layout.addWidget(self.btn_nav_audio)
-        sidebar_layout.addWidget(self.btn_nav_pdfs)
-        smart_header_widget = QWidget()
-        smart_header_layout = QHBoxLayout(smart_header_widget)
-        smart_header_layout.setContentsMargins(20, 16, 20, 4)
-        lbl_smart_title = QLabel("SMART FOLDERS")
-        lbl_smart_title.setObjectName("smartSidebarTitle")
-        self.btn_add_smart = QPushButton("")
+        brand.addWidget(logo)
+        brand.addWidget(title_label)
+        brand.addStretch()
+        sidebar_layout.addLayout(brand)
+        sidebar_layout.addSpacing(24)
+
+        def section_title(text):
+            label = QLabel(text)
+            label.setObjectName("sidebarToolHeader")
+            return label
+
+        sidebar_layout.addWidget(section_title("LIBRARY"))
+        nav_buttons = []
+        self._nav_counts = []
+        for index, label in enumerate(("Videos", "Images", "Audio", "PDFs")):
+            button = QPushButton(label)
+            button.setObjectName("navButton")
+            button.setProperty("active", index == 0)
+            button.setIconSize(QSize(17, 17))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(34)
+            button.clicked.connect(lambda _checked, page=index: self._switch_page(page))
+            count = QLabel("0", button)
+            count.setObjectName("navCount")
+            count.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            counts = QHBoxLayout(button)
+            counts.setContentsMargins(0, 0, 12, 0)
+            counts.addStretch()
+            counts.addWidget(count)
+            self._nav_counts.append(count)
+            nav_buttons.append(button)
+            sidebar_layout.addWidget(button)
+        self.btn_nav_videos, self.btn_nav_images, self.btn_nav_audio, self.btn_nav_pdfs = nav_buttons
+
+        sidebar_layout.addSpacing(18)
+        sidebar_layout.addWidget(section_title("WORKSPACE"))
+        self._sidebar_tool_buttons = []
+        for label, icon_name, slot, shortcut in (
+            ("Overview", "stats", self._open_library_dashboard, "Ctrl+Shift+B"),
+            ("Rename presets", "presets", self._open_preset_manager, "Ctrl+Shift+P"),
+            ("Duplicate resolver", "duplicate", self._open_duplicate_resolver, "Ctrl+Alt+D"),
+            ("Folder profiles", "folder", self._open_folder_profiles, "Ctrl+Alt+P"),
+        ):
+            button = QPushButton(label)
+            button.setObjectName("sidebarToolButton")
+            button.setIconSize(QSize(16, 16))
+            button.setMinimumHeight(30)
+            button.setToolTip(f"{label} ({shortcut})")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(slot)
+            self._sidebar_tool_buttons.append((button, icon_name))
+            sidebar_layout.addWidget(button)
+
+        sidebar_layout.addSpacing(18)
+        smart_header = QHBoxLayout()
+        smart_header.addWidget(section_title("SMART FOLDERS"))
+        smart_header.addStretch()
+        self.btn_add_smart = QPushButton()
         self.btn_add_smart.setObjectName("btnAddSmartFolder")
-        self.btn_add_smart.setFixedSize(20, 20)
-        self.btn_add_smart.setIconSize(QSize(14, 14))
+        self.btn_add_smart.setFixedSize(25, 25)
+        self.btn_add_smart.setIconSize(QSize(13, 13))
         self.btn_add_smart.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_add_smart.setToolTip("Create a new Smart Folder")
+        self.btn_add_smart.setToolTip("Create a smart folder")
+        self.btn_add_smart.setAccessibleName("Create a smart folder")
         self.btn_add_smart.clicked.connect(self._create_smart_folder_dialog)
-        smart_header_layout.addWidget(lbl_smart_title, 0, Qt.AlignmentFlag.AlignVCenter)
-        smart_header_layout.addStretch()
-        smart_header_layout.addWidget(self.btn_add_smart, 0, Qt.AlignmentFlag.AlignVCenter)
+        smart_header.addWidget(self.btn_add_smart)
+        sidebar_layout.addLayout(smart_header)
         self.smart_scroll = QScrollArea()
+        self.smart_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.smart_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.smart_scroll.setWidgetResizable(True)
-        self.smart_scroll.setMinimumHeight(40)
         self.smart_container = QWidget()
         self.smart_container_layout = QVBoxLayout(self.smart_container)
         self.smart_container_layout.setContentsMargins(0, 0, 0, 0)
-        self.smart_container_layout.setSpacing(4)
+        self.smart_container_layout.setSpacing(3)
         self.smart_container_layout.addStretch()
         self.smart_scroll.setWidget(self.smart_container)
         self.smart_folders_config = []
         self.smart_folder_nav_items = {}
         self.smart_folder_tabs = {}
-        sidebar_layout.addWidget(smart_header_widget)
         sidebar_layout.addWidget(self.smart_scroll, 1)
 
-        # Bottom-left: Tools Section
-        tools_section = QWidget()
-        tools_section_layout = QVBoxLayout(tools_section)
-        tools_section_layout.setContentsMargins(12, 4, 12, 6)
-        tools_section_layout.setSpacing(2)
-
-        sidebar_divider = QFrame()
-        sidebar_divider.setObjectName("sidebarDivider")
-        sidebar_divider.setFrameShape(QFrame.Shape.HLine)
-        sidebar_divider.setFrameShadow(QFrame.Shadow.Sunken)
-        tools_section_layout.addWidget(sidebar_divider)
-
-        tools_header = QLabel("TOOLS")
-        tools_header.setObjectName("sidebarToolHeader")
-        tools_section_layout.addWidget(tools_header)
-
-        self._sidebar_tool_buttons = []
-        is_dark = getattr(self, 'current_theme', 'dark') == 'dark'
-
-        tool_actions_def = [
-            ("Rename Presets", "presets", self._open_preset_manager, "Rename Presets (Ctrl+Shift+P)"),
-            ("Preview Changes", "preview", self._open_preview_changes, "Preview Changes (Ctrl+Shift+V)"),
-            ("Dashboard", "stats", self._open_library_dashboard, "Library Dashboard (Ctrl+Shift+B)"),
-            ("Dedupe Resolver", "duplicate", self._open_duplicate_resolver, "Find & Resolve Duplicates (Ctrl+Alt+D)"),
-            ("Tag Editor", "tag", self._open_tag_editor, "Media Tag Editor (Ctrl+Shift+T)"),
-            ("Folder Profiles", "folder", self._open_folder_profiles, "Folder Profiles & Auto-Watch (Ctrl+Alt+P)"),
-        ]
-
-        for text, icon_name, slot, tooltip in tool_actions_def:
-            btn = QPushButton(f" {text}")
-            btn.setObjectName("sidebarToolButton")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setIcon(get_vector_icon(icon_name, is_dark))
-            btn.setIconSize(QSize(15, 15))
-            btn.setMinimumHeight(28)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setToolTip(tooltip)
-            btn.clicked.connect(slot)
-            tools_section_layout.addWidget(btn)
-            self._sidebar_tool_buttons.append((btn, icon_name))
-
-        sidebar_layout.addWidget(tools_section)
+        divider = QFrame()
+        divider.setObjectName("sidebarDivider")
+        divider.setFixedHeight(1)
+        sidebar_layout.addWidget(divider)
+        sidebar_layout.addSpacing(6)
+        utilities = QHBoxLayout()
+        utilities.setSpacing(2)
+        self.btn_settings = QPushButton("Settings")
+        self.btn_settings.setObjectName("sidebarToolButton")
+        self.btn_settings.setIconSize(QSize(16, 16))
+        self.btn_settings.clicked.connect(self._toggle_settings)
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        utilities.addWidget(self.btn_settings, 1)
+        self.btn_global_mute = QPushButton()
+        self.btn_global_mute.setObjectName("btnGlobalMute")
+        self.btn_global_mute.setToolTip("Mute all playback")
+        self.btn_global_mute.setAccessibleName("Mute all playback")
+        self.btn_global_mute.clicked.connect(self._toggle_global_mute)
+        self.btn_help = QPushButton()
+        self.btn_help.setObjectName("btnHelp")
+        self.btn_help.setToolTip("About MediaFlow and help")
+        self.btn_help.setAccessibleName("About MediaFlow and help")
+        self.btn_help.clicked.connect(self._show_help_dialog)
+        self._sidebar_tool_buttons.append((self.btn_help, "info"))
+        for button in (self.btn_global_mute, self.btn_help):
+            button.setFixedSize(30, 30)
+            button.setIconSize(QSize(16, 16))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            utilities.addWidget(button)
+        sidebar_layout.addLayout(utilities)
         main_layout.addWidget(sidebar)
+
         self.content_wrapper = SettingsOverlayContainer(self)
         header_bar = QFrame()
         header_bar.setObjectName("headerBar")
         header_layout = QHBoxLayout(header_bar)
         header_layout.setContentsMargins(24, 16, 24, 16)
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        self.page_context = QLabel("Media library")
+        self.page_context.setObjectName("pageContext")
         self.page_title = QLabel("Videos")
         self.page_title.setObjectName("pageTitle")
-        self.btn_global_mute = QPushButton("")
-        self.btn_global_mute.setObjectName("btnGlobalMute")
-        self.btn_global_mute.setFixedSize(36, 36)
-        self.btn_global_mute.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_global_mute.clicked.connect(self._toggle_global_mute)
-        self.btn_global_mute.setIconSize(QSize(20, 20))
-        self.btn_help = QPushButton("?")
-        self.btn_help.setObjectName("btnHelp")
-        self.btn_help.setFixedSize(36, 36)
-        self.btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_help.setToolTip("About MediaFlow & Help")
-        self.btn_help.clicked.connect(self._show_help_dialog)
-        self.btn_settings = QPushButton("")
-        self.btn_settings.setObjectName("btnSettingsToggle")
-        self.btn_settings.setFixedSize(36, 36)
-        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_settings.clicked.connect(self._toggle_settings)
-        self.btn_settings.setIconSize(QSize(20, 20))
-        header_layout.addWidget(self.page_title)
-        header_layout.addSpacing(20)
-        self.progress_bar = NebulaProgressBar()
+        self.page_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.page_title.setTextFormat(Qt.TextFormat.PlainText)
+        titles.addWidget(self.page_context)
+        titles.addWidget(self.page_title)
+        header_layout.addLayout(titles, 1)
+        self.progress_bar = QProgressBar()
         self.progress_bar.setFixedHeight(18)
         self.progress_bar.setVisible(False)
         self.progress_bar.setTextVisible(True)
-        self.progress_bar.setMinimumWidth(250)
-        self.progress_bar.setMaximumWidth(400)
+        self.progress_bar.setMaximumWidth(220)
         header_layout.addWidget(self.progress_bar)
-        header_layout.addStretch()
-        header_layout.addWidget(self.btn_global_mute)
-        header_layout.addSpacing(8)
-        header_layout.addWidget(self.btn_help)
-        header_layout.addSpacing(8)
-        header_layout.addWidget(self.btn_settings)
+        self.tools_button = QPushButton("Tools")
+        self.tools_button.setObjectName("headerTools")
+        self.tools_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tools_button.setMinimumHeight(33)
+        header_layout.addWidget(self.tools_button)
+        self.add_folder_button = QPushButton("Add folder")
+        self.add_folder_button.setObjectName("headerAddFolder")
+        self.add_folder_button.setToolTip("Add a folder to this library (Ctrl+O)")
+        self.add_folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_folder_button.setMinimumHeight(33)
+        self.add_folder_button.clicked.connect(self._on_shortcut_open_folder)
+        header_layout.addWidget(self.add_folder_button)
         self.content_wrapper.container_layout.addWidget(header_bar)
         self.stacked_widget = QStackedWidget()
         self.content_wrapper.container_layout.addWidget(self.stacked_widget, 1)
@@ -16609,6 +15522,14 @@ class MediaFlowWindow(QMainWindow):
         self.stacked_widget.addWidget(self.image_tab)
         self.stacked_widget.addWidget(self.audio_tab)
         self.stacked_widget.addWidget(self.pdf_tab)
+        self._library_count_timer = QTimer(self)
+        self._library_count_timer.setSingleShot(True)
+        self._library_count_timer.setInterval(80)
+        self._library_count_timer.timeout.connect(self._refresh_library_counts)
+        for tab in (self.video_tab, self.image_tab, self.audio_tab, self.pdf_tab):
+            model = tab.table.model()
+            for signal in (model.rowsInserted, model.rowsRemoved, model.modelReset):
+                signal.connect(self._schedule_library_counts)
         main_layout.addWidget(self.content_wrapper, 1)
 
         self.settings_panel = QFrame(self.content_wrapper)
@@ -16634,18 +15555,27 @@ class MediaFlowWindow(QMainWindow):
         outer_layout.setContentsMargins(16, 24, 16, 24)
         outer_layout.setSpacing(16)
         settings_header = QHBoxLayout()
-        settings_title = QLabel("Settings & Folders")
-        settings_title.setStyleSheet("font-size: 16px; font-weight: 600; color: #a78bfa;")
+        settings_title = QLabel("Settings")
+        settings_title.setObjectName("settingsTitle")
         self.btn_close_settings = QPushButton("")
         self.btn_close_settings.setObjectName("btnCloseSettings")
         self.btn_close_settings.setFixedSize(28, 28)
         self.btn_close_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close_settings.clicked.connect(self._toggle_settings)
         self.btn_close_settings.setIconSize(QSize(18, 18))
+        self.btn_close_settings.setToolTip("Close settings")
+        self.btn_close_settings.setAccessibleName("Close settings")
         settings_header.addWidget(settings_title)
         settings_header.addStretch()
         settings_header.addWidget(self.btn_close_settings)
         outer_layout.addLayout(settings_header)
+        from PyQt6.QtWidgets import QTabBar
+        settings_tabs = QTabBar()
+        settings_tabs.setObjectName("settingsTabs")
+        settings_tabs.setExpanding(True)
+        settings_tabs.setDrawBase(False)
+        settings_tabs.setAccessibleName("Settings categories")
+        outer_layout.addWidget(settings_tabs)
         scroll_area = QScrollArea()
         scroll_area.setObjectName("settingsScrollArea")
         scroll_area.setWidgetResizable(True)
@@ -16660,20 +15590,21 @@ class MediaFlowWindow(QMainWindow):
         appearance_sec = QGroupBox("Appearance")
         appearance_sec_layout = QVBoxLayout(appearance_sec)
         theme_row = QHBoxLayout()
-        theme_lbl = QLabel("Theme Mode:")
+        theme_lbl = QLabel("Color mode")
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(["System (Auto)", "Light", "Dark"])
-        self.theme_combo.setToolTip("System (Auto): matches OS preference · Light: clean light theme · Dark: futuristic dark theme")
+        self.theme_combo.setToolTip("Follow the system appearance or choose a color mode")
         self.theme_combo.currentTextChanged.connect(self._on_theme_changed)
         theme_row.addWidget(theme_lbl)
         theme_row.addWidget(self.theme_combo, 1)
         appearance_sec_layout.addLayout(theme_row)
 
         accent_row = QHBoxLayout()
-        accent_lbl = QLabel("Color Accent:")
+        accent_lbl = QLabel("Accent")
         self.accent_combo = QComboBox()
-        self.accent_combo.addItems(["Deep Space", "Orange", "Red", "Blue", "Violet", "Emerald"])
-        self.accent_combo.setToolTip("Customizes primary neon accent and highlight glows across all tabs and controls")
+        for name in studio_theme.ACCENT_COLORS:
+            self.accent_combo.addItem("Teal" if name == "Deep Space" else name, name)
+        self.accent_combo.setToolTip("Color for primary actions and selected controls")
         self.accent_combo.currentTextChanged.connect(self._on_theme_changed)
         accent_row.addWidget(accent_lbl)
         accent_row.addWidget(self.accent_combo, 1)
@@ -16685,6 +15616,7 @@ class MediaFlowWindow(QMainWindow):
         size_lbl.setToolTip("Scales text across the whole app (Compact / Normal / Large)")
         self.ui_size_combo = QComboBox()
         self.ui_size_combo.addItems(["Compact", "Normal", "Large"])
+        self.ui_size_combo.setCurrentText("Normal")
         self._ui_size_syncing = False
         self.ui_size_combo.currentTextChanged.connect(self._on_ui_size_changed)
         size_row.addWidget(size_lbl)
@@ -16765,7 +15697,8 @@ class MediaFlowWindow(QMainWindow):
 
         # Preview layout
         self.template_preview_label = QLabel()
-        self.template_preview_label.setStyleSheet("font-size: 11px; color: #a78bfa; font-weight: 500;")
+        self.template_preview_label.setObjectName("settingsExample")
+        self.template_preview_label.setWordWrap(True)
         naming_layout.addWidget(self.template_preview_label)
 
         # Keep extension checkbox
@@ -16928,7 +15861,7 @@ class MediaFlowWindow(QMainWindow):
         ff_row.addWidget(self.btn_clear_ff)
         ff_sec_layout.addLayout(ff_row)
         settings_layout.addWidget(ff_sec)
-        videos_sec = QGroupBox("Videos Directories")
+        videos_sec = QGroupBox("Video folders")
         videos_sec_layout = QVBoxLayout(videos_sec)
         self.videos_list_widget = QListWidget()
         self.btn_add_video_folder = QPushButton("Add Folder")
@@ -16956,7 +15889,7 @@ class MediaFlowWindow(QMainWindow):
         
         videos_sec_layout.addLayout(video_btn_layout)
         settings_layout.addWidget(videos_sec)
-        images_sec = QGroupBox("Images Directories")
+        images_sec = QGroupBox("Image folders")
         images_sec_layout = QVBoxLayout(images_sec)
         self.images_list_widget = QListWidget()
         self.btn_add_image_folder = QPushButton("Add Folder")
@@ -16984,7 +15917,7 @@ class MediaFlowWindow(QMainWindow):
         
         images_sec_layout.addLayout(image_btn_layout)
         settings_layout.addWidget(images_sec)
-        audio_sec = QGroupBox("Audio Directories")
+        audio_sec = QGroupBox("Audio folders")
         audio_sec_layout = QVBoxLayout(audio_sec)
         self.audio_list_widget = QListWidget()
         self.btn_add_audio_folder = QPushButton("Add Folder")
@@ -17013,7 +15946,7 @@ class MediaFlowWindow(QMainWindow):
         audio_sec_layout.addLayout(audio_btn_layout)
         settings_layout.addWidget(audio_sec)
 
-        pdf_sec = QGroupBox("PDFs Directories")
+        pdf_sec = QGroupBox("PDF folders")
         pdf_sec_layout = QVBoxLayout(pdf_sec)
         self.pdf_list_widget = QListWidget()
         self.btn_add_pdf_folder = QPushButton("Add Folder")
@@ -17057,10 +15990,37 @@ class MediaFlowWindow(QMainWindow):
         open_with_sec_layout.addWidget(self.btn_configure_open_with)
         settings_layout.addWidget(open_with_sec)
 
+        categories = (
+            ("General", (appearance_sec,)),
+            ("Naming", (naming_sec,)),
+            ("Folders", (videos_sec, images_sec, audio_sec, pdf_sec)),
+            ("Apps", (apps_sec, ff_sec, open_with_sec)),
+        )
+        for label, _ in categories:
+            settings_tabs.addTab(label)
+
+        def show_category(index):
+            for page, (_, groups) in enumerate(categories):
+                for group in groups:
+                    group.setVisible(page == index)
+            scroll_area.verticalScrollBar().setValue(0)
+
+        settings_tabs.currentChanged.connect(show_category)
+        show_category(0)
         settings_layout.addStretch()
         scroll_area.setWidget(scroll_widget)
         outer_layout.addWidget(scroll_area, 1)
         self._update_template_preview()
+
+    def _schedule_library_counts(self, *_):
+        if not self._library_count_timer.isActive():
+            self._library_count_timer.start()
+
+    def _refresh_library_counts(self):
+        for label, tab in zip(self._nav_counts, (self.video_tab, self.image_tab, self.audio_tab, self.pdf_tab)):
+            count = tab.table.rowCount()
+            label.setText(f"{count:,}" if count < 10000 else f"{count // 1000}k")
+            label.setToolTip(f"{count:,} files")
 
     def _manage_open_with_apps(self):
         dialog = ConfigureOpenWithDialog(self.open_with_apps, self)
@@ -17074,7 +16034,7 @@ class MediaFlowWindow(QMainWindow):
 
     def _on_theme_changed(self, _text=None):
         mode = self.theme_combo.currentText()
-        accent = self.accent_combo.currentText()
+        accent = self.accent_combo.currentData()
         ThemeManager.apply_theme(self, mode, accent)
         # Debounced: _save_state serializes every row of every tab + fsyncs —
         # a synchronous call per toggle froze the GUI on large libraries.
@@ -17085,7 +16045,7 @@ class MediaFlowWindow(QMainWindow):
     def _on_ui_size_changed(self, text):
         if getattr(self, '_ui_size_syncing', False): return
         self.ui_scale = self.UI_SCALES.get(text, 1.0)
-        ThemeManager.apply_theme(self, self.theme_combo.currentText(), self.accent_combo.currentText())
+        ThemeManager.apply_theme(self, self.theme_combo.currentText(), self.accent_combo.currentData())
         if getattr(self, '_settings_visible', False):
             self._reposition_settings_panel(animate=False)
         self._debounced_save_state()
@@ -17191,9 +16151,8 @@ class MediaFlowWindow(QMainWindow):
     def _show_shortcut_cheatsheet(self):
         """D1: F1 keyboard shortcut reference."""
         is_dark = getattr(self, 'current_theme', 'dark') == 'dark'
-        bg = "#1e1b4b" if is_dark else "#ffffff"
-        fg = "#e5e7eb" if is_dark else "#1f2937"
-        key_fg = "#c4b5fd" if is_dark else "#4338ca"
+        fg = self.palette().text().color().name()
+        key_fg = self.palette().link().color().name()
         rows_html = "".join(
             f"<tr><td style='padding:4px 18px 4px 0;color:{key_fg};white-space:nowrap;'>"
             f"<b>{k}</b></td><td style='padding:4px 0;color:{fg};'>{d}</td></tr>"
@@ -17210,7 +16169,6 @@ class MediaFlowWindow(QMainWindow):
         btn.clicked.connect(dlg.accept)
         h = QHBoxLayout(); h.addStretch(); h.addWidget(btn); h.addStretch()
         lay.addLayout(h)
-        dlg.setStyleSheet(f"QDialog {{ background: {bg}; }}")
         dlg.exec()
 
     def _switch_page(self, index: int):
@@ -17223,6 +16181,7 @@ class MediaFlowWindow(QMainWindow):
                 pass
 
         self.stacked_widget.setCurrentIndex(index)
+        self.page_context.setText("Media library")
         if index == 0: self.page_title.setText("Videos")
         elif index == 1: self.page_title.setText("Images")
         elif index == 2: self.page_title.setText("Audio")
@@ -17329,6 +16288,7 @@ class MediaFlowWindow(QMainWindow):
         idx = self.stacked_widget.indexOf(smart_tab)
         if idx >= 0:
             self.stacked_widget.setCurrentIndex(idx)
+            self.page_context.setText("Smart folder")
             self.page_title.setText(name)
             self.btn_nav_videos.setProperty("active", False)
             self.btn_nav_images.setProperty("active", False)
@@ -17359,7 +16319,12 @@ class MediaFlowWindow(QMainWindow):
                 logger.warning("Smart folder refresh failed: %s", e)
 
     def refresh_smart_folder_tab(self, smart_tab: MediaTab):
+        history, redo = list(smart_tab._rename_history), list(smart_tab._redo_history)
         smart_tab._on_clear()
+        smart_tab._rename_history[:] = history
+        smart_tab._redo_history[:] = redo
+        smart_tab.btn_undo.setEnabled(bool(history))
+        smart_tab.btn_redo.setEnabled(bool(redo))
         sources = []
         if smart_tab.media_type in ['video', 'all'] and hasattr(self, 'video_tab'): sources.extend(self.video_tab.media_infos)
         if smart_tab.media_type in ['image', 'all'] and hasattr(self, 'image_tab'): sources.extend(self.image_tab.media_infos)
@@ -17373,13 +16338,11 @@ class MediaFlowWindow(QMainWindow):
         smart_tab.table.setSortingEnabled(False)
         for info in matching_infos: smart_tab._on_file_found(info)
         smart_tab.table.setSortingEnabled(True)
-        smart_tab._update_stats()
-        smart_tab._load_visible_widgets()
+        smart_tab._apply_filter()
         has = smart_tab.table.rowCount() > 0
         smart_tab.btn_relocate.setEnabled(has)
         smart_tab.btn_find_dupes.setEnabled(has)
         smart_tab.btn_clear.setVisible(has)
-        smart_tab.btn_process.setEnabled(has)
 
     def _setup_shortcuts(self):
         shortcut_open = QAction("Add Folder", self)
@@ -17512,7 +16475,8 @@ class MediaFlowWindow(QMainWindow):
 
     def _build_tools_bar(self):
         is_dark = getattr(self, 'current_theme', 'dark') == 'dark'
-        tools_menu = self.menuBar().addMenu("Tools")
+        tools_menu = QMenu("Tools", self.tools_button)
+        self.tools_button.setMenu(tools_menu)
         self._tools_menu = tools_menu
         self._tools_menu_actions = []
         for text, icon_name, slot_name in self._TOOLS_BAR_ACTIONS:
@@ -17535,6 +16499,9 @@ class MediaFlowWindow(QMainWindow):
         tools_menu.addAction(act_keys)
 
     def _refresh_tools_bar_icons(self, is_dark: bool):
+        tokens = studio_theme.colors(is_dark, self.current_accent)
+        self.add_folder_button.setIcon(get_vector_icon("plus", is_dark, tokens["on_action"]))
+        self.add_folder_button.setIconSize(QSize(15, 15))
         for btn, icon_name in getattr(self, '_sidebar_tool_buttons', []):
             btn.setIcon(get_vector_icon(icon_name, is_dark))
         for act, icon_name in getattr(self, '_tools_menu_actions', []):
@@ -17866,9 +16833,9 @@ class MediaFlowWindow(QMainWindow):
                 preview_parts.append(f"[{item.text()}]")
         if preview_parts:
             formula = self.naming_separator.join(preview_parts)
-            self.template_preview_label.setText(f"Formula Preview: {formula}")
+            self.template_preview_label.setText(formula)
         else:
-            self.template_preview_label.setText("Formula Preview: (no fields checked)")
+            self.template_preview_label.setText("Select a field to preview the naming pattern.")
 
     def _refresh_all_tab_previews(self):
         tabs = [self.video_tab, self.image_tab, self.audio_tab, self.pdf_tab]
@@ -17913,7 +16880,7 @@ class MediaFlowWindow(QMainWindow):
                 'video_tab': self.video_tab.get_state_dict(), 'image_tab': self.image_tab.get_state_dict(), 'audio_tab': self.audio_tab.get_state_dict(), 'pdf_tab': self.pdf_tab.get_state_dict(),
                 'smart_folders': getattr(self, 'smart_folders_config', []),
                 'theme': self.theme_combo.currentText(),
-                'theme_accent': self.accent_combo.currentText(),
+                'theme_accent': self.accent_combo.currentData(),
                 # FIX: global mute was never persisted — every launch reset it
                 'global_mute': bool(getattr(self, 'global_mute', False)),
                 'ui_scale': float(getattr(self, 'ui_scale', 1.0)),
@@ -18067,7 +17034,7 @@ class MediaFlowWindow(QMainWindow):
                     saved_theme = "System (Auto)"
 
             # Normalize accent
-            valid_accents = [self.accent_combo.itemText(i) for i in range(self.accent_combo.count())]
+            valid_accents = [self.accent_combo.itemData(i) for i in range(self.accent_combo.count())]
             if saved_accent not in valid_accents:
                 saved_accent = "Deep Space"
 
@@ -18076,7 +17043,7 @@ class MediaFlowWindow(QMainWindow):
             self.theme_combo.blockSignals(False)
 
             self.accent_combo.blockSignals(True)
-            self.accent_combo.setCurrentText(saved_accent)
+            self.accent_combo.setCurrentIndex(self.accent_combo.findData(saved_accent))
             self.accent_combo.blockSignals(False)
 
             ThemeManager.apply_theme(self, saved_theme, saved_accent)
@@ -18459,23 +17426,15 @@ class MediaFlowWindow(QMainWindow):
         is_dark = (self.current_theme == "dark")
         self.btn_global_mute.setIcon(get_vector_icon('mute' if self.global_mute else 'unmute', is_dark))
         self.btn_global_mute.setText("")
-        tabs = []
-        if hasattr(self, 'video_tab'): tabs.append(self.video_tab)
-        if hasattr(self, 'image_tab'): tabs.append(self.image_tab)
-        if hasattr(self, 'audio_tab'): tabs.append(self.audio_tab)
-        if hasattr(self, 'pdf_tab'): tabs.append(self.pdf_tab)
-        # CRITICAL: smart folder tabs are full MediaTab instances with their own
-        # audio_output — must be muted too or audio plays at full volume after
-        # switching to a smart folder post-mute.
-        if hasattr(self, 'smart_folder_tabs'):
-            tabs.extend(self.smart_folder_tabs.values())
-        for tab in tabs:
-            if hasattr(tab, 'audio_output') and tab.audio_output: tab.audio_output.setMuted(self.global_mute)
-            if hasattr(tab, 'btn_mute') and tab.btn_mute:
-                tab.btn_mute.setIcon(get_vector_icon('mute' if self.global_mute else 'unmute', is_dark))
-                tab.btn_mute.setText("")
-        if hasattr(self, 'hover_overlay') and self.hover_overlay and self.hover_overlay.isVisible():
-            self.hover_overlay.audio_output.setMuted(self.global_mute)
+        mute_action = "Unmute all playback" if self.global_mute else "Mute all playback"
+        self.btn_global_mute.setToolTip(mute_action)
+        self.btn_global_mute.setAccessibleName(mute_action)
+        roots = [self]
+        roots.extend(w for w in QApplication.topLevelWidgets()
+                     if w.parentWidget() is None and getattr(w, 'parent_window', None) is self)
+        for root in roots:
+            for output in root.findChildren(QAudioOutput):
+                _sync_global_mute(output, self)
         # Persist the toggle immediately: only closeEvent happened to save it
         # before, so a crash/power-loss silently reverted the setting.
         self._debounced_save_state()
@@ -18957,8 +17916,8 @@ def main():
     app.setFont(font)
     
     palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#0f0c29"))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor("#e0e0e0"))
+    palette.setColor(QPalette.ColorRole.Window, QColor("#171B1E"))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor("#E7ECEB"))
     app.setPalette(palette)
 
     window = MediaFlowWindow()
