@@ -5848,7 +5848,7 @@ class AudioPlayerBar(QFrame):
         self.title_lbl.setMaximumWidth(240)
         meta_col.addWidget(self.title_lbl)
 
-        self.subtitle_lbl = QLabel("Double-click a track to play", left_widget)
+        self.subtitle_lbl = QLabel("Click a track to play", left_widget)
         self.subtitle_lbl.setMaximumWidth(240)
         meta_col.addWidget(self.subtitle_lbl)
 
@@ -6230,7 +6230,7 @@ class AudioPlayerBar(QFrame):
         self.current_row = -1
         self.current_filepath = ""
         self.title_lbl.setText("No track playing")
-        self.subtitle_lbl.setText("Double-click a track to play")
+        self.subtitle_lbl.setText("Click a track to play")
         self.art_label.setPixmap(_create_fallback_art_pixmap(48, 48, radius=6))
         self.lbl_elapsed.setText("00:00")
         self.lbl_total.setText("00:00")
@@ -7816,6 +7816,8 @@ class ComparisonViewWindow(QMainWindow):
 
         # Delete the main file first: if it fails (locked/denied), no sidecars
         # have been touched yet. Sidecars are only removed after it succeeds.
+        if self.parent_tab is not None:
+            self.parent_tab._release_file_locks([info.filepath], keep_player=self)
         success = send_to_recycle_bin(info.filepath)
         trashed = []
         if success:
@@ -10311,6 +10313,8 @@ class MediaTab(QWidget):
         root_layout.addLayout(bottom_layout)
         if self.media_type == 'audio':
             self.audio_player_bar = AudioPlayerBar(self)
+            self.table.clicked.connect(self._on_audio_item_clicked)
+            self.grid_view.clicked.connect(self._on_audio_item_clicked)
             root_layout.addWidget(self.audio_player_bar)
 
     def _make_stat_card(self, value: str, label: str) -> QFrame:
@@ -12697,6 +12701,19 @@ class MediaTab(QWidget):
             msg
         )
 
+    def _on_audio_item_clicked(self, index):
+        if QApplication.keyboardModifiers() != Qt.KeyboardModifier.NoModifier:
+            return
+        row = (index.row() if index.model() is self.table.model()
+               else self._find_row_for_info(index.data(Qt.ItemDataRole.UserRole)))
+        info = self._get_row_info(row) if row >= 0 else None
+        if info:
+            bar = self.audio_player_bar
+            if bar.current_row == row and bar.current_filepath == os.path.abspath(info.filepath):
+                bar.player.play()
+            else:
+                bar.play_row(row)
+
     def _on_cell_double_clicked(self, row: int, col: int):
         if col == self.COL_FILENAME: return
         self._play_video(row)
@@ -12740,14 +12757,22 @@ class MediaTab(QWidget):
                     main_win._native_players.append(player_win)
                     return
 
+        launched = False
         if player_path and player_path != "native" and os.path.exists(player_path):
-            try: subprocess.Popen([player_path, filepath]); return
+            try:
+                subprocess.Popen([player_path, filepath])
+                launched = True
             except Exception as e: QMessageBox.warning(self, "Player Error", f"Cannot open with selected player:\n{e}\nFalling back to system default.")
-        try:
-            if sys.platform == "win32": os.startfile(filepath)
-            elif sys.platform == "darwin": subprocess.run(["open", filepath])
-            else: subprocess.run(["xdg-open", filepath])
-        except Exception as e: QMessageBox.warning(self, "Playback Error", f"Cannot open file:\n{e}")
+        if not launched:
+            try:
+                if sys.platform == "win32": os.startfile(filepath)
+                elif sys.platform == "darwin": subprocess.run(["open", filepath], check=True)
+                else: subprocess.run(["xdg-open", filepath], check=True)
+            except Exception as e:
+                QMessageBox.warning(self, "Playback Error", f"Cannot open file:\n{e}")
+                return
+        if info.media_type == 'audio' and self.audio_player_bar is not None:
+            self.audio_player_bar.player.pause()
 
     def _play_four_videos(self, filepaths):
         # Inform the user if more than 4 were passed (only first 4 will play).
@@ -14750,22 +14775,43 @@ class MediaTab(QWidget):
         if hasattr(self, 'preview_image') and self.preview_image:
             self.preview_image.clear()
 
-    def _release_file_locks(self, target_filepaths: list[str] = None):
-        target_set = {os.path.normcase(os.path.abspath(p)) for p in target_filepaths} if target_filepaths else None
-        if target_set and hasattr(self, 'player') and self.player.source().toLocalFile():
-            current_preview = os.path.normcase(os.path.abspath(self.player.source().toLocalFile()))
-            if current_preview in target_set:
-                self._stop_and_clear_media_player()
-        elif not target_set:
-            self._stop_and_clear_media_player()
+    def _release_file_locks(self, target_filepaths: list[str] = None, *, keep_player=None):
+        target_set = {_abs_path_key(p) for p in target_filepaths} if target_filepaths else set()
+        resolved_targets = None
+
+        def targeted(path):
+            nonlocal resolved_targets
+            if not target_set:
+                return True
+            if not path:
+                return False
+            if _abs_path_key(path) in target_set:
+                return True
+            # Only resolve junctions when a loaded file has a different spelling.
+            if resolved_targets is None:
+                resolved_targets = {_abs_path_key(os.path.realpath(p)) for p in target_filepaths}
+            return _abs_path_key(os.path.realpath(path)) in resolved_targets
+
         main_win = self.window()
+        tabs = [self]
+        if target_set:
+            tabs.extend(tab for tab in main_win.findChildren(MediaTab) if tab is not self)
+        for tab in tabs:
+            preview = tab.player.source().toLocalFile() if getattr(tab, 'player', None) else ""
+            if targeted(preview):
+                tab._stop_and_clear_media_player()
+            bar = tab.audio_player_bar
+            if bar and bar.current_filepath and targeted(bar.current_filepath):
+                bar.stop()
         if main_win:
             if hasattr(main_win, 'hover_overlay') and main_win.hover_overlay:
                 overlay_info = getattr(main_win.hover_overlay, 'info', None)
-                if not target_set or overlay_info is None or os.path.normcase(os.path.abspath(overlay_info.filepath)) in target_set:
+                if overlay_info is None or targeted(overlay_info.filepath):
                     main_win.hover_overlay.hide_preview()
             if hasattr(main_win, '_native_players') and main_win._native_players:
                 for player_win in list(main_win._native_players):
+                    if player_win is keep_player:
+                        continue
                     try:
                         if player_win.isVisible():
                             p_path = getattr(player_win, 'filepath', None)
@@ -14773,15 +14819,11 @@ class MediaTab(QWidget):
                             mult_paths = getattr(player_win, 'filepaths', None)
                             info_l = getattr(player_win, 'info_left', None)
                             info_r = getattr(player_win, 'info_right', None)
-                            paths = set()
-                            if p_path: paths.add(os.path.normcase(os.path.abspath(p_path)))
-                            if cur_path: paths.add(os.path.normcase(os.path.abspath(cur_path)))
+                            paths = [p_path, cur_path, getattr(info_l, 'filepath', None),
+                                     getattr(info_r, 'filepath', None)]
                             if mult_paths and isinstance(mult_paths, (list, tuple)):
-                                for mp in mult_paths:
-                                    if mp: paths.add(os.path.normcase(os.path.abspath(mp)))
-                            if info_l: paths.add(os.path.normcase(os.path.abspath(info_l.filepath)))
-                            if info_r: paths.add(os.path.normcase(os.path.abspath(info_r.filepath)))
-                            if target_set is None or (paths & target_set):
+                                paths.extend(mult_paths)
+                            if any(targeted(p) for p in paths):
                                 player_win.close()
                     except RuntimeError:
                         pass
@@ -14911,7 +14953,7 @@ class MediaTab(QWidget):
             self.player.play()
         elif info.media_type == 'audio':
             self.preview_stack.setCurrentIndex(0)
-            self.preview_controls.setVisible(True)
+            self.preview_controls.setVisible(self.audio_player_bar is None)
             placeholder_pix = QPixmap(290, 220)
             main_win = self.window()
             is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark'
@@ -14922,6 +14964,8 @@ class MediaTab(QWidget):
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.drawPixmap((290 - 64) // 2, (220 - 64) // 2, icon_px)
             self.preview_image.setPixmap(placeholder_pix)
+            if self.audio_player_bar is not None:
+                return
             self.player.setSource(QUrl.fromLocalFile(filepath))
             is_globally_muted = getattr(main_win, 'global_mute', False)
             self.audio_output.setMuted(is_globally_muted)

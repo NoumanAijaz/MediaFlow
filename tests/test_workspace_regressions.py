@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import sys
 import wave
 from pathlib import Path
@@ -105,6 +107,41 @@ def test_initial_audio_play_respects_filtered_rows(audio_library, remaining):
         assert Path(tab.audio_player_bar.current_filepath).name == "charlie.mp3"
     else:
         assert not tab.audio_player_bar.current_filepath
+
+
+@pytest.mark.parametrize("grid", [False, True], ids=["table", "grid"])
+def test_click_audio_plays_clicked_track_then_advances(tmp_path, qtbot, monkeypatch, grid):
+    tab = mf.MediaTab("audio")
+    qtbot.addWidget(tab)
+    bar = tab.audio_player_bar
+    plays = []
+    monkeypatch.setattr(mf.QMediaPlayer, "setSource", lambda *args: None)
+    monkeypatch.setattr(mf.QMediaPlayer, "play", lambda player: plays.append(player))
+    for name in ("alpha", "bravo", "charlie"):
+        path = tmp_path / (name + ".wav")
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            audio.writeframes(bytes(16000))
+        tab._on_file_found(mf.MediaInfo(str(path), "audio"))
+    tab.table.sortItems(tab.COL_FILENAME, mf.Qt.SortOrder.DescendingOrder)
+    tab.btn_toggle_preview.setChecked(True)
+    tab.resize(1200, 680)
+    tab.view_stack.setCurrentIndex(int(grid))
+    tab.show()
+    bar.play_row(2)
+    assert Path(bar.current_filepath).stem == "alpha"
+    plays.clear()
+    view = tab.grid_view if grid else tab.table
+    info = tab._get_row_info(0)
+    item = tab._grid_item(info) if grid else tab.table.item(0, tab.COL_FILENAME)
+    view.scrollToItem(item)
+    qtbot.mouseClick(view.viewport(), mf.Qt.MouseButton.LeftButton, pos=view.visualItemRect(item).center())
+    assert Path(bar.current_filepath).stem == "charlie"
+    assert bar.title_lbl.text() == "charlie"
+    assert plays == [bar.player]
+    bar._on_media_status_changed(mf.QMediaPlayer.MediaStatus.EndOfMedia)
+    assert Path(bar.current_filepath).stem == "bravo"
+    assert plays == [bar.player, bar.player]
 
 
 @pytest.mark.parametrize("direction,row,expected", [("play_next", 2, "bravo"), ("play_prev", 0, "bravo")])
@@ -254,3 +291,120 @@ def test_global_mute_reaches_docked_and_detached_outputs(qtbot, monkeypatch):
     assert not detached.audio_output.isMuted()
     win._toggle_global_mute()
     assert detached.audio_output.isMuted()
+
+
+@pytest.mark.parametrize("case", ["same-tab", "smart-folder", "extended-path", "junction"])
+def test_audio_file_operation_releases_only_target_track(qtbot, tmp_path, case):
+    window = mf.QStackedWidget()
+    qtbot.addWidget(window)
+    audio = mf.MediaTab("audio")
+    window.addWidget(audio)
+    origin = mf.MediaTab("all", is_smart_folder=True) if case == "smart-folder" else audio
+    if origin is not audio:
+        window.addWidget(origin)
+    folder = tmp_path / "album"
+    folder.mkdir()
+    path = folder / "playing.wav"
+    target = path
+    if case == "extended-path":
+        if os.name != "nt":
+            pytest.skip("Windows extended-length path")
+        target = Path("\\\\?\\" + str(path))
+    if case == "junction":
+        link = tmp_path / "library"
+        if os.name == "nt":
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(folder)], capture_output=True)
+            if result.returncode:
+                pytest.skip("could not create a junction on this system")
+        else:
+            link.symlink_to(folder, target_is_directory=True)
+        target = link / path.name
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(80000))
+    audio._on_file_found(mf.MediaInfo(str(path), "audio"))
+    bar = audio.audio_player_bar
+    try:
+        bar.play_row(0)
+        qtbot.waitUntil(lambda: bar.player.duration() > 0)
+        origin._release_file_locks([str(tmp_path / "unrelated.wav")])
+        assert bar.current_filepath == str(path)
+        origin._release_file_locks([str(target)])
+        target.rename(tmp_path / "renamed.wav")
+        assert bar.player.source().isEmpty()
+        assert bar.current_filepath == ""
+    finally:
+        bar.stop()
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_dock_pauses_only_after_external_handoff(audio_library, monkeypatch, success):
+    tab = audio_library
+    calls = []
+    monkeypatch.setattr(tab.audio_player_bar.player, "pause", lambda: calls.append("pause"))
+    monkeypatch.setattr(mf.QMessageBox, "warning", lambda *args: calls.append("warning"))
+
+    def launch(*args, **kwargs):
+        calls.append("launch")
+        if not success:
+            raise OSError("No playback application available")
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(os, "startfile", launch)
+    else:
+        monkeypatch.setattr(mf.subprocess, "run", launch)
+    tab._play_video(0)
+    assert calls == (["launch", "pause"] if success else ["launch", "warning"])
+
+
+def test_click_plays_audio_with_unknown_duration(qtbot, tmp_path, monkeypatch):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg fixture encoder is unavailable")
+    path = tmp_path / "song.mka"
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+                    "-t", "3", "-c:a", "pcm_s16le", str(path)], check=True)
+    monkeypatch.setattr(mf, "get_file_deep_metadata", lambda *args: None)
+    info = mf.MediaInfo(str(path), "audio")
+    assert not info.is_valid and "duration" in info.error_message
+    tab = mf.MediaTab("audio")
+    qtbot.addWidget(tab)
+    tab._on_file_found(info)
+    try:
+        tab._on_audio_item_clicked(tab.table.model().index(0, tab.COL_FILENAME))
+        assert tab.audio_player_bar.current_filepath == str(path)
+        qtbot.waitUntil(lambda: tab.audio_player_bar.player.position() > 0)
+    finally:
+        tab.audio_player_bar.stop()
+
+
+def test_comparison_can_recycle_track_loaded_in_dock(qtbot, tmp_path, monkeypatch):
+    tab = mf.MediaTab("audio")
+    qtbot.addWidget(tab)
+    for name in ("one", "two"):
+        path = tmp_path / (name + ".wav")
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(80000))
+        tab._on_file_found(mf.MediaInfo(str(path), "audio"))
+    left, right = tab._get_row_info(0), tab._get_row_info(1)
+    dlg = mf.ComparisonViewWindow(left, right, parent_tab=tab, parent=tab)
+    dlg.show()
+    tab._native_players = [dlg]
+    destination = tmp_path / "recycled.wav"
+    def recycle(path):
+        Path(path).rename(destination)
+        return True
+    monkeypatch.setattr(mf, "send_to_recycle_bin", recycle)
+    monkeypatch.setattr(mf, "append_rename_audit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mf.QMessageBox, "question", lambda *args: mf.QMessageBox.StandardButton.Yes)
+    try:
+        tab.audio_player_bar.play_row(0)
+        qtbot.waitUntil(lambda: tab.audio_player_bar.player.duration() > 0)
+        dlg._delete_file(left)
+        assert destination.is_file()
+        assert tab.table.rowCount() == 1
+        assert tab.audio_player_bar.player.source().isEmpty()
+    finally:
+        tab.audio_player_bar.stop()
+        dlg.close()
