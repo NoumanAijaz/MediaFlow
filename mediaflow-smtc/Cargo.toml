@@ -1,0 +1,28 @@
+[package]
+name = "mediaflow-smtc"
+version = "0.1.0"
+edition = "2021"
+authors = ["MediaFlow"]
+description = "Windows System Media Transport Controls (SMTC) bridge for MediaFlow media keys + overlay"
+
+[lib]
+name = "mediaflow_smtc"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

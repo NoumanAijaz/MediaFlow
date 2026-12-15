@@ -109,6 +109,64 @@ def ensure_output_unlocked(script_dir):
         sys.exit(1)
 
 
+def ensure_smtc_dll(script_dir):
+    """Locate (or build) mediaflow_smtc.dll for Windows media-key support.
+
+    Returns the DLL path if available, else None. The bridge is optional: a
+    missing DLL simply disables media keys / the system overlay, so this never
+    aborts the build.
+    """
+    if os.name != "nt":
+        return None
+
+    dll_name = "mediaflow_smtc.dll"
+    candidates = [
+        os.path.join(script_dir, dll_name),
+        os.path.join(script_dir, "mediaflow-smtc", "target", "release", dll_name),
+        os.path.join(script_dir, "mediaflow-smtc", "target", "debug", dll_name),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+
+    # Not prebuilt — try to compile it with cargo if available.
+    manifest = os.path.join(script_dir, "mediaflow-smtc", "Cargo.toml")
+    if not os.path.isfile(manifest):
+        print("[INFO] No mediaflow-smtc crate found; skipping SMTC bridge.")
+        return None
+
+    import shutil
+    cargo = shutil.which("cargo")
+    if not cargo:
+        print("[INFO] cargo not found on PATH; building without Windows media-key support.")
+        return None
+
+    print("[INFO] Building SMTC media-key bridge with cargo (release)...")
+    try:
+        result = subprocess.run(
+            [cargo, "build", "--release", "--manifest-path", manifest],
+            cwd=script_dir, capture_output=True, text=True,
+        )
+    except Exception as exc:
+        print(f"[WARN] SMTC bridge build failed to start: {exc}")
+        return None
+
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()[-5:]
+        print("[WARN] SMTC bridge cargo build failed; continuing without media keys.")
+        for line in tail:
+            print(f"       {line}")
+        return None
+
+    built = os.path.join(script_dir, "mediaflow-smtc", "target", "release", dll_name)
+    if os.path.isfile(built):
+        print(f"[INFO] SMTC bridge built: {built}")
+        return built
+
+    print("[WARN] SMTC bridge build reported success but DLL is missing; skipping.")
+    return None
+
+
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cmd_prefix = find_build_python(script_dir)
@@ -132,6 +190,9 @@ def main():
             rust_binary = c
             break
 
+    # ── Windows SMTC bridge DLL (media keys + system media overlay) ──
+    smtc_dll = ensure_smtc_dll(script_dir)
+
     cmd = cmd_prefix + [
         "-m", "PyInstaller",
         "--onefile",
@@ -150,6 +211,12 @@ def main():
         cmd.extend(["--add-binary", f"{rust_binary}{os.pathsep}."])
     else:
         print("[INFO] No compiled mediaflow-core.exe found; building with native Python fallback only.")
+
+    if smtc_dll:
+        print(f"[INFO] Bundling SMTC media-key bridge: {smtc_dll}")
+        cmd.extend(["--add-binary", f"{smtc_dll}{os.pathsep}."])
+    else:
+        print("[INFO] No mediaflow_smtc.dll available; building without Windows media-key support.")
 
     cmd.append(os.path.join(script_dir, "mediaflow.py"))
 

@@ -32,3 +32,7 @@ rename_audit.csv
 # Rust
 mediaflow-core/target/
 mediaflow-core.exe
+
+# SMTC media-key bridge (Rust cdylib)
+mediaflow-smtc/target/
+mediaflow_smtc.dll
