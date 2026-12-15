@@ -21,6 +21,7 @@ import threading
 import tempfile
 import weakref
 import studio_theme
+import smtc_bridge
 from datetime import datetime, timedelta
 from decimal import Decimal
 import numpy as np
@@ -106,7 +107,7 @@ from PyQt6.QtGui import (
     QPen, QPainterPath, QCursor, QImageReader, QPolygon, QLinearGradient,
     QImageIOHandler, QTransform
 )
-from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 
 class NamingTemplateListWidget(QListWidget):
@@ -3108,6 +3109,9 @@ class ConfigureOpenWithDialog(QDialog):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._smooth_scroll = SmoothWheelScroller(self.table)
         layout.addWidget(self.table)
         
         btn_layout = QHBoxLayout()
@@ -3270,6 +3274,8 @@ class SmartRelocateDialog(QDialog):
         preview_group = QGroupBox("3. Preview (First 10 Files)")
         preview_layout = QVBoxLayout(preview_group)
         self.preview_list = QListWidget()
+        self.preview_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._smooth_scroll = SmoothWheelScroller(self.preview_list)
         preview_layout.addWidget(self.preview_list)
         layout.addWidget(preview_group, 1)
         
@@ -3373,6 +3379,8 @@ class BatchTagDialog(QDialog):
 
         layout.addWidget(QLabel("Preview:"))
         self.preview_list = QListWidget()
+        self.preview_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._smooth_scroll = SmoothWheelScroller(self.preview_list)
         layout.addWidget(self.preview_list)
 
         btn_layout = QHBoxLayout()
@@ -3559,6 +3567,163 @@ def _sync_global_mute(output, window):
         button.setIcon(get_vector_icon('mute' if window.global_mute else 'unmute', is_dark))
 
 
+class _SystemAudioOutput(QAudioOutput):
+    """QAudioOutput that keeps following the OS default playback device.
+
+    QAudioOutput snapshots the default device when it is constructed. If the
+    user later switches the desktop output (e.g. speakers -> headphones), a
+    plain QAudioOutput keeps rendering to the old endpoint. Mirror the new
+    system default whenever QMediaDevices reports a change; Qt's FFmpeg
+    backend rebuilds its audio sink on deviceChanged, so playing audio moves
+    to the new device without restarting playback.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # Keep the watcher alive for as long as this output exists; Qt
+        # disconnects the slots automatically when either is deleted.
+        # QMediaDevices emits audioOutputsChanged both when devices come and
+        # go and when the user picks a different system default.
+        self._device_watcher = QMediaDevices(self)
+        self._device_watcher.audioOutputsChanged.connect(self._resync_with_default)
+        self._resync_with_default()
+
+    def _resync_with_default(self):
+        self._follow_system_default(QMediaDevices.defaultAudioOutput())
+
+    def _follow_system_default(self, device):
+        if device is None or device.isNull():
+            return
+        try:
+            current = self.device()
+            if current is not None and not current.isNull() and current.id() == device.id():
+                return
+            self.setDevice(device)
+        except RuntimeError:
+            # The C++ output can already be gone while a queued signal lands.
+            pass
+
+
+class SmoothWheelScroller(QObject):
+    """Animated wheel scrolling for a QAbstractScrollArea.
+
+    Qt applies wheel deltas instantly, so one notch jumps the view. This
+    helper accumulates the requested distance and eases the scroll bar
+    toward it with an OutCubic curve: rows glide, while repeated wheel ticks
+    still add up so fast scrolling stays responsive.
+    """
+
+    def __init__(self, area, duration_ms=220, parent=None):
+        super().__init__(parent if parent is not None else area)
+        self._area = area
+        self._duration_ms = max(0, int(duration_ms))
+        self._v_anim = QPropertyAnimation(area.verticalScrollBar(), b"value", self)
+        self._h_anim = QPropertyAnimation(area.horizontalScrollBar(), b"value", self)
+        for anim in (self._v_anim, self._h_anim):
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.setDuration(self._duration_ms)
+        # Dragging the bar must win over any scroll animation in flight.
+        area.verticalScrollBar().sliderPressed.connect(self._v_anim.stop)
+        area.horizontalScrollBar().sliderPressed.connect(self._h_anim.stop)
+        area.viewport().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel and watched is self._area.viewport():
+            if self.handle_wheel(event):
+                return True
+        return super().eventFilter(watched, event)
+
+    def handle_wheel(self, event) -> bool:
+        """Apply a wheel event to the area; returns True when it was consumed."""
+        if event.type() != QEvent.Type.Wheel:
+            return False
+        pixel = event.pixelDelta()
+        angle = event.angleDelta()
+        if not pixel.isNull():
+            dx, dy, per_pixel = pixel.x(), pixel.y(), True
+        else:
+            dx, dy, per_pixel = angle.x(), angle.y(), False
+        # Qt6 QWheelEvent deltas already reflect OS natural-scrolling direction;
+        # do not re-negate when event.inverted() is True.
+        if dx == 0 and dy == 0:
+            return False
+
+        if abs(dx) > abs(dy):
+            bar, anim, delta = (self._area.horizontalScrollBar(), self._h_anim, dx)
+        else:
+            bar, anim, delta = (self._area.verticalScrollBar(), self._v_anim, dy)
+        if not self._scroll_bar(bar, anim, delta, per_pixel, event.modifiers()):
+            return False
+        event.accept()
+        return True
+
+    def _scroll_bar(self, bar, anim, delta, per_pixel, modifiers) -> bool:
+        if delta == 0 or bar.maximum() <= bar.minimum():
+            return False
+
+        if per_pixel:
+            # Touchpad/precision wheel deltas are already in pixels.
+            amount = int(round(delta))
+        else:
+            if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+                # Match Qt: modifier + wheel scrolls a page per notch.
+                step = max(1, bar.pageStep())
+                amount = int(round((delta / 120.0) * step))
+                amount = max(-step, min(step, amount))
+            else:
+                lines = QApplication.wheelScrollLines()
+                if lines <= 0:
+                    lines = 3
+                # singleStep is one item in ScrollPerItem mode and the item
+                # height in pixel mode — both are the right unit here.
+                step = max(1, bar.singleStep())
+                amount = int(round((delta / 120.0) * lines * step))
+            if amount == 0:
+                amount = 1 if delta > 0 else -1
+        # Qt wheel semantics: positive delta scrolls up/left, i.e. toward
+        # lower scroll-bar values.
+        amount = -amount
+
+        if self._animations_disabled():
+            anim.stop()
+            target = max(bar.minimum(), min(bar.maximum(), bar.value() + amount))
+            if target == bar.value():
+                return False
+            bar.setValue(target)
+            return True
+
+        running = anim.state() == QPropertyAnimation.State.Running
+        if running:
+            # Accumulate from the pending destination, not the current
+            # in-flight value, so quick successive ticks don't get lost.
+            base = int(anim.endValue())
+        else:
+            base = bar.value()
+        target = max(bar.minimum(), min(bar.maximum(), base + amount))
+        if target == bar.value():
+            if running:
+                # The new tick cancels the remaining glide exactly here.
+                anim.stop()
+                return True
+            return False
+        if running:
+            anim.stop()
+        anim.setStartValue(bar.value())
+        anim.setEndValue(target)
+        anim.start()
+        return True
+
+    def _animations_disabled(self) -> bool:
+        # Dialogs may not carry the main window's accessibility setting, so
+        # walk the parent chain as well as the window.
+        w = self._area.window()
+        while w is not None:
+            if getattr(w, 'reduced_motion', False):
+                return True
+            w = w.parentWidget()
+        return False
+
+
 class TrimExportWorker(QThread):
     # NOTE: renamed from 'finished' — that name shadows QThread.finished with
     # an incompatible signature (fragile/undefined behavior in PyQt).
@@ -3706,7 +3871,7 @@ class QuickTrimDialog(QDialog):
 
         # Media player backend
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.setVideoOutput(self.video_widget)
         self.audio_output.setVolume(0.7)
@@ -4484,6 +4649,7 @@ class DetailedInfoDialog(QDialog):
         self._loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.scroll_layout.addWidget(self._loading_label)
         scroll.setWidget(self.scroll_widget)
+        self._smooth_scroll = SmoothWheelScroller(scroll)
         layout.addWidget(scroll, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         buttons.accepted.connect(self.accept)
@@ -4700,7 +4866,7 @@ class HoverPreviewOverlay(QWidget):
         container_layout.addWidget(self.video_widget)
         
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.setVideoOutput(self.video_widget)
         
@@ -5523,12 +5689,15 @@ class NativeAudioPlayerWindow(QMainWindow):
 
         # Player setup
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.positionChanged.connect(self._position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(lambda state: self._update_play_button_text())
         self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+
+        # Expose the popped-out audio player to Windows media keys / SMTC overlay.
+        smtc_bridge.get_smtc_bridge().register_player(self.player, self, "music")
 
     def load_track(self, filepath: str, start_pos_ms: int = 0, auto_play: bool = True):
         self.filepath = os.path.abspath(filepath)
@@ -5811,12 +5980,15 @@ class AudioPlayerBar(QFrame):
         self.is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
 
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.positionChanged.connect(self._position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(lambda state: self._update_play_button_text())
         self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+
+        # Expose this dock player to Windows media keys / the SMTC overlay.
+        smtc_bridge.get_smtc_bridge().register_player(self.player, self, "music")
 
         self._build_ui()
         self.update_theme(self.is_dark)
@@ -6439,7 +6611,7 @@ class NativeVideoPlayerWindow(QMainWindow):
         
         # Player setup
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.setVideoOutput(self.video_widget)
         
@@ -6451,6 +6623,9 @@ class NativeVideoPlayerWindow(QMainWindow):
         self.player.seekableChanged.connect(self._on_seekable_changed)
         self.seek_slider.valueChanged.connect(self._on_slider_moved)
         self.seek_slider.sliderReleased.connect(self._on_slider_released)
+
+        # Expose the video player to Windows media keys / SMTC overlay.
+        smtc_bridge.get_smtc_bridge().register_player(self.player, self, "video")
         
         global_mute = getattr(parent, 'global_mute', False) if parent else False
         self.audio_output.setMuted(global_mute)
@@ -7083,7 +7258,7 @@ class SingleVideoSubPlayer(QWidget):
         
         # Player setup
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.setVideoOutput(self.video_widget)
         
@@ -7092,6 +7267,9 @@ class SingleVideoSubPlayer(QWidget):
         self.player.durationChanged.connect(self._on_player_duration_changed)
         self.player.playbackStateChanged.connect(self._on_player_state_changed)
         self.seek_slider.valueChanged.connect(self._on_slider_moved)
+
+        # Expose this split-screen pane to Windows media keys (last-active pane wins).
+        smtc_bridge.get_smtc_bridge().register_player(self.player, self, "video")
         
         # Load and play
         self.player.setSource(QUrl.fromLocalFile(filepath))
@@ -7383,7 +7561,7 @@ class _ComparisonPane(QWidget):
             layout.addWidget(self.video_widget, 1)
 
             self.player = QMediaPlayer(self)
-            self.audio_output = QAudioOutput(self)
+            self.audio_output = _SystemAudioOutput(self)
             self.player.setAudioOutput(self.audio_output)
             self.player.setVideoOutput(self.video_widget)
             self.audio_output.setVolume(0.7)
@@ -7435,6 +7613,9 @@ class _ComparisonPane(QWidget):
             self.player.durationChanged.connect(self._on_duration_changed)
             self.player.playbackStateChanged.connect(self._on_playback_state_changed)
 
+            # Expose comparison video panes to Windows media keys (last-active pane wins).
+            smtc_bridge.get_smtc_bridge().register_player(self.player, self, "video")
+
             self.player.setSource(QUrl.fromLocalFile(info.filepath))
             self.player.pause()
 
@@ -7470,7 +7651,7 @@ class _ComparisonPane(QWidget):
 
             if info.media_type == 'audio':
                 self.player = QMediaPlayer(self)
-                self.audio_output = QAudioOutput(self)
+                self.audio_output = _SystemAudioOutput(self)
                 self.player.setAudioOutput(self.audio_output)
                 self.audio_output.setVolume(0.7)
 
@@ -7519,6 +7700,9 @@ class _ComparisonPane(QWidget):
                 self.player.positionChanged.connect(self._on_position_changed)
                 self.player.durationChanged.connect(self._on_duration_changed)
                 self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+
+                # Expose comparison audio panes to Windows media keys.
+                smtc_bridge.get_smtc_bridge().register_player(self.player, self, "music")
         # Audio panes create their player above with no source yet — load it
         # here. Video panes already loaded + paused on their first frame, so
         # re-setting the source would be redundant. Image/PDF panes have NO
@@ -8286,6 +8470,7 @@ class LibraryDashboardDialog(QDialog):
         self._content_lay.setContentsMargins(2, 2, 2, 2)
         self._content_lay.setSpacing(14)
         scroll.setWidget(content)
+        self._smooth_scroll = SmoothWheelScroller(scroll)
         root.addWidget(scroll, 1)
 
         stats = self._collect()
@@ -8445,6 +8630,8 @@ class RenamePresetManagerDialog(QDialog):
         left_lbl = QLabel("Saved Presets")
         left.addWidget(left_lbl)
         self.preset_list = QListWidget()
+        self.preset_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._preset_smooth = SmoothWheelScroller(self.preset_list)
         self.preset_list.currentRowChanged.connect(self._on_preset_selected)
         left.addWidget(self.preset_list, 1)
         body.addLayout(left, 5)
@@ -8456,6 +8643,8 @@ class RenamePresetManagerDialog(QDialog):
 
         self.fields_list = QListWidget()
         self.fields_list.setFixedHeight(150)
+        self.fields_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._fields_smooth = SmoothWheelScroller(self.fields_list)
         checked_now = set(getattr(main_win, 'naming_fields', []) or [])
         ordered_now = getattr(main_win, 'naming_all_fields_ordered', None) or list(DEFAULT_NAMING_FIELDS_ORDERED)
         for f_name in ordered_now:
@@ -8713,6 +8902,9 @@ class PreviewChangesDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._smooth_scroll = SmoothWheelScroller(self.table)
         self.table.itemDoubleClicked.connect(self._on_double_click)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -8993,6 +9185,9 @@ class DuplicateResolverDialog(QDialog):
         self.tree.setHeaderLabels(["File", "Details"])
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.tree.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._smooth_scroll = SmoothWheelScroller(self.tree)
         lay.addWidget(self.tree, 1)
 
         self.status_label = QLabel("Collecting files from the active tab…")
@@ -9541,6 +9736,9 @@ class FolderProfilesDialog(QDialog):
         self.table.setColumnWidth(1, 220)
         header.setMinimumSectionSize(160)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._smooth_scroll = SmoothWheelScroller(self.table)
         lay.addWidget(self.table, 1)
 
         self.status_label = QLabel("")
@@ -10132,6 +10330,7 @@ class MediaTab(QWidget):
         self.table.setItemDelegateForColumn(self.COL_STATUS, StatusBadgeDelegate(self))
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._table_smooth = SmoothWheelScroller(self.table)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.SelectedClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         self.table.itemChanged.connect(self._on_item_changed)
@@ -10161,6 +10360,9 @@ class MediaTab(QWidget):
         self.grid_view.setIconSize(QSize(_ts_w, _ts_h))
         self.grid_view.setGridSize(QSize(_ts_w + 20, _ts_h + 50))
         self.grid_view.setWordWrap(True)
+        self.grid_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.grid_view.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._grid_smooth = SmoothWheelScroller(self.grid_view)
         self.grid_view.itemSelectionChanged.connect(self._on_grid_selection_changed)
         self.grid_view.itemDoubleClicked.connect(self._on_grid_item_double_clicked)
         self.grid_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -11794,19 +11996,9 @@ class MediaTab(QWidget):
     def _handle_stats_wheel(self, event) -> bool:
         if not hasattr(self, 'stats_scroll') or not self.stats_scroll:
             return False
-        vbar = self.stats_scroll.verticalScrollBar()
-        if not vbar or vbar.maximum() <= 0:
-            return False
-        delta = event.angleDelta().y()
-        if delta == 0:
-            delta = event.angleDelta().x()
-        if delta != 0:
-            step = int((delta / 120.0) * -60)
-            if step == 0:
-                step = -30 if delta > 0 else 30
-            vbar.setValue(vbar.value() + step)
-            event.accept()
-            return True
+        smooth = getattr(self, '_stats_smooth', None)
+        if smooth is not None:
+            return smooth.handle_wheel(event)
         return False
 
     def _start_hover_timer(self, info, global_rect):
@@ -14382,6 +14574,7 @@ class MediaTab(QWidget):
         self.stats_layout.setSpacing(12)
         
         self.stats_scroll.setWidget(self.stats_content)
+        self._stats_smooth = SmoothWheelScroller(self.stats_scroll)
         layout.addWidget(self.stats_scroll, 1)
 
         # Install event filters for mouse wheel routing across panel components
@@ -14613,7 +14806,7 @@ class MediaTab(QWidget):
         content_layout.addWidget(self.preview_controls)
 
         self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
+        self.audio_output = _SystemAudioOutput(self)
         self.player.setAudioOutput(self.audio_output)
         self.player.setVideoOutput(self.video_widget)
         self.player.positionChanged.connect(self._on_player_position_changed)
@@ -14732,6 +14925,7 @@ class MediaTab(QWidget):
         content_layout.addStretch()
 
         self.preview_scroll.setWidget(self.preview_content)
+        self._preview_smooth = SmoothWheelScroller(self.preview_scroll)
         preview_layout.addWidget(self.preview_scroll)
 
     def _setup_inspector_actions(self, is_video: bool = True):
@@ -15484,6 +15678,7 @@ class MediaFlowWindow(QMainWindow):
         self.smart_container_layout.setSpacing(3)
         self.smart_container_layout.addStretch()
         self.smart_scroll.setWidget(self.smart_container)
+        self._smart_smooth = SmoothWheelScroller(self.smart_scroll)
         self.smart_folders_config = []
         self.smart_folder_nav_items = {}
         self.smart_folder_tabs = {}
@@ -15718,6 +15913,8 @@ class MediaFlowWindow(QMainWindow):
         self.template_list = NamingTemplateListWidget(self)
         self.template_list.setFixedHeight(180)
         self.template_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.template_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._template_smooth = SmoothWheelScroller(self.template_list)
         
         # Populate QListWidget initially (signals blocked to avoid saving default state immediately)
         self.template_list.blockSignals(True)
@@ -15908,6 +16105,8 @@ class MediaFlowWindow(QMainWindow):
         videos_sec = QGroupBox("Video folders")
         videos_sec_layout = QVBoxLayout(videos_sec)
         self.videos_list_widget = QListWidget()
+        self.videos_list_widget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._videos_smooth = SmoothWheelScroller(self.videos_list_widget)
         self.btn_add_video_folder = QPushButton("Add Folder")
         self.btn_add_video_folder.setObjectName("btnSettingsAdd")
         self.btn_add_video_folder.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -15936,6 +16135,8 @@ class MediaFlowWindow(QMainWindow):
         images_sec = QGroupBox("Image folders")
         images_sec_layout = QVBoxLayout(images_sec)
         self.images_list_widget = QListWidget()
+        self.images_list_widget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._images_smooth = SmoothWheelScroller(self.images_list_widget)
         self.btn_add_image_folder = QPushButton("Add Folder")
         self.btn_add_image_folder.setObjectName("btnSettingsAdd")
         self.btn_add_image_folder.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -15964,6 +16165,8 @@ class MediaFlowWindow(QMainWindow):
         audio_sec = QGroupBox("Audio folders")
         audio_sec_layout = QVBoxLayout(audio_sec)
         self.audio_list_widget = QListWidget()
+        self.audio_list_widget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._audio_smooth = SmoothWheelScroller(self.audio_list_widget)
         self.btn_add_audio_folder = QPushButton("Add Folder")
         self.btn_add_audio_folder.setObjectName("btnSettingsAdd")
         self.btn_add_audio_folder.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -15993,6 +16196,8 @@ class MediaFlowWindow(QMainWindow):
         pdf_sec = QGroupBox("PDF folders")
         pdf_sec_layout = QVBoxLayout(pdf_sec)
         self.pdf_list_widget = QListWidget()
+        self.pdf_list_widget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._pdf_smooth = SmoothWheelScroller(self.pdf_list_widget)
         self.btn_add_pdf_folder = QPushButton("Add Folder")
         self.btn_add_pdf_folder.setObjectName("btnSettingsAdd")
         self.btn_add_pdf_folder.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -16053,6 +16258,7 @@ class MediaFlowWindow(QMainWindow):
         show_category(0)
         settings_layout.addStretch()
         scroll_area.setWidget(scroll_widget)
+        self._settings_smooth = SmoothWheelScroller(scroll_area)
         outer_layout.addWidget(scroll_area, 1)
         self._update_template_preview()
 
@@ -17964,6 +18170,11 @@ def main():
     palette.setColor(QPalette.ColorRole.WindowText, QColor("#E7ECEB"))
     app.setPalette(palette)
 
+    # ── Windows media-key / SMTC session ──
+    # Created before the window so audio/video players can register during
+    # construction; attached to the main window's HWND once it is shown.
+    smtc = smtc_bridge.init_smtc_bridge(app)
+
     window = MediaFlowWindow()
 
     def _second_instance_connected():
@@ -17996,6 +18207,10 @@ def main():
     app.aboutToQuit.connect(_instance_server.close)
 
     window.show()
+
+    # Bind the SMTC session to the now-realized main window so media keys and
+    # the Windows overlay control MediaFlow. No-op if the bridge DLL is absent.
+    smtc.attach_window(window)
 
     # ── C2: launch folders from the command line ──
     cli_dirs = [os.path.abspath(a) for a in sys.argv[1:] if os.path.isdir(a)]

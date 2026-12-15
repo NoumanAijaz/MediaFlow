@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PyQt6.QtGui import QWheelEvent
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -408,3 +409,45 @@ def test_comparison_can_recycle_track_loaded_in_dock(qtbot, tmp_path, monkeypatc
     finally:
         tab.audio_player_bar.stop()
         dlg.close()
+
+
+@pytest.mark.parametrize("inverted", [False, True])
+@pytest.mark.parametrize("use_pixel", [False, True], ids=["angle", "pixel"])
+@pytest.mark.parametrize("delta_y", [-120, 120], ids=["down", "up"])
+def test_smooth_wheel_scroller_matches_qlistwidget_direction(qtbot, inverted, use_pixel, delta_y):
+    def make_list():
+        lw = mf.QListWidget()
+        qtbot.addWidget(lw)
+        lw.addItems([f"row {i}" for i in range(100)])
+        lw.resize(220, 120)
+        lw.show()
+        lw.verticalScrollBar().setValue(20)
+        return lw
+
+    plain = make_list()
+    smooth = make_list()
+    scroller = mf.SmoothWheelScroller(smooth, duration_ms=10)
+    pixel = mf.QPoint(0, delta_y // 3) if use_pixel else mf.QPoint(0, 0)
+
+    def send_wheel(target):
+        ev = QWheelEvent(
+            mf.QPointF(50, 50),
+            mf.QPointF(50, 50),
+            pixel,
+            mf.QPoint(0, delta_y),
+            mf.Qt.MouseButton.NoButton,
+            mf.Qt.KeyboardModifier.NoModifier,
+            mf.Qt.ScrollPhase.NoScrollPhase,
+            inverted,
+        )
+        mf.QApplication.sendEvent(target.viewport(), ev)
+
+    send_wheel(plain)
+    send_wheel(smooth)
+    qtbot.waitUntil(lambda: scroller._v_anim.state() != mf.QPropertyAnimation.State.Running)
+
+    plain_delta = plain.verticalScrollBar().value() - 20
+    smooth_delta = smooth.verticalScrollBar().value() - 20
+    assert plain_delta != 0
+    assert (smooth_delta > 0) == (plain_delta > 0)
+    assert (smooth_delta < 0) == (plain_delta < 0)
