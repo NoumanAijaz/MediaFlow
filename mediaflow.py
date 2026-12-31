@@ -15231,9 +15231,9 @@ class MediaTab(QWidget):
             preview_item = self.table.item(row, self.COL_PREVIEW)
             p_text = preview_item.text().strip() if preview_item else ""
             _tok = _theme_tokens(self)
-            if p_text.startswith("➜  "):
-                # Prefix is 2 chars ("→ "); p_text[3:] previously sliced off the first char of the target filename.
-                self.insp_target_name.setText(p_text[2:].lstrip())
+            if p_text.startswith(("➜", "→", "->")):
+                stripped = p_text[2:] if p_text.startswith("->") else p_text[1:]
+                self.insp_target_name.setText(stripped.lstrip())
                 self.insp_target_name.setStyleSheet(f"color: {_tok['success']}; font-weight: bold; font-size: 11px;")
             elif p_text and p_text != "—":
                 self.insp_target_name.setText(p_text)
