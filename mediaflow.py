@@ -449,6 +449,21 @@ def _safe_single_shot(delay_ms: int, owner: QObject, callback) -> None:
     QTimer.singleShot(delay_ms, _runner)
 
 
+def _theme_tokens(widget=None) -> dict:
+    """Return active studio_theme color tokens for a widget or main window."""
+    is_dark = True
+    accent = 'Deep Space'
+    if widget is not None:
+        try:
+            win = widget.window() if hasattr(widget, 'window') else widget
+            if win is not None:
+                is_dark = getattr(win, 'current_theme', 'dark') == 'dark'
+                accent = getattr(win, 'current_accent', 'Deep Space')
+        except Exception:
+            pass
+    return studio_theme.colors(is_dark, accent)
+
+
 def _renamed_extension(dst: str, current_ext: str) -> str:
     """Extension to keep on the model after renaming a file to `dst`.
 
@@ -4647,7 +4662,7 @@ class AudioTagEditorDialog(QDialog):
         layout.addLayout(form)
 
         self.status_lbl = QLabel("")
-        self.status_lbl.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['muted']}; font-size: 11px;")
         layout.addWidget(self.status_lbl)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
@@ -4674,14 +4689,14 @@ class AudioTagEditorDialog(QDialog):
             self._mutagen_ok = False
             self._read_error = "mutagen is not installed — run: pip install mutagen"
             self.status_lbl.setText(self._read_error)
-            self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
+            self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['danger']}; font-size: 11px;")
         except Exception as e:
             self._mutagen_ok = False
             # Keep the real reason: reporting "mutagen is not installed" for a
             # read failure sent the user off to reinstall a working library.
             self._read_error = f"Could not read tags: {e}"
             self.status_lbl.setText(self._read_error)
-            self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
+            self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['danger']}; font-size: 11px;")
 
     def get_values(self) -> dict:
         return {k: self._edits[k].text().strip() for k in self.FIELDS}
@@ -4714,11 +4729,10 @@ class DetailedInfoDialog(QDialog):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(14)
         
-        main_win = parent.window() if parent else self.window()
-        is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
-        accent_color = self.palette().link().color().name()
-        text_color = "#e0e0e0" if is_dark else "#0f172a"
-        sub_text_color = "#7c7c9a" if is_dark else "#64748b"
+        tokens = _theme_tokens(parent or self)
+        accent_color = tokens['accent']
+        text_color = tokens['text']
+        sub_text_color = tokens['muted']
         
         filename = os.path.basename(filepath)
         header_label = QLabel(filename)
@@ -4735,12 +4749,19 @@ class DetailedInfoDialog(QDialog):
         layout.addWidget(sep)
         if not get_ffprobe_command(custom_ffprobe_path):
             warning_banner = QFrame()
-            warning_banner.setStyleSheet(f"QFrame {{ background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 8px; padding: 8px; }}")
+            warning_banner.setStyleSheet(
+                f"QFrame {{ background: {tokens['raised']}; border: 1px solid {tokens['danger']}; "
+                f"border-left: 4px solid {tokens['danger']}; border-radius: 6px; padding: 8px; }}"
+            )
             warn_layout = QVBoxLayout(warning_banner)
             warn_title = QLabel("Deep Metadata Unavailable")
-            warn_title.setStyleSheet(f"font-weight: bold; color: #f87171; font-size: 12px;")
+            warn_title.setStyleSheet(
+                f"font-weight: bold; color: {tokens['danger']}; font-size: 12px; background: transparent; border: none;"
+            )
             warn_desc = QLabel("Detailed video/audio codecs and HDR detection require FFprobe.\nConfigure the path to ffprobe.exe in settings.")
-            warn_desc.setStyleSheet(f"color: #fca5a5; font-size: 11px;")
+            warn_desc.setStyleSheet(
+                f"color: {tokens['muted']}; font-size: 11px; background: transparent; border: none;"
+            )
             warn_desc.setWordWrap(True)
             warn_layout.addWidget(warn_title)
             warn_layout.addWidget(warn_desc)
@@ -5113,9 +5134,18 @@ class HoverPreviewOverlay(QWidget):
             pass
         super().closeEvent(event)
 
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide_preview()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _check_mouse_position(self):
-        # Hide if cursor left the target thumbnail cell.
-        if not self.target_global_rect.contains(QCursor.pos()):
+        # Hide if the main window lost focus (e.g., Alt+Tab) or cursor left the thumbnail.
+        if (self.parent_window is not None and not self.parent_window.isActiveWindow()) or (
+            not self.target_global_rect.contains(QCursor.pos())
+        ):
             self.hide_preview()
 
     def _get_random_position(self):
@@ -5149,44 +5179,49 @@ class ToastNotification(QWidget):
         self.parent_window = parent
 
         is_dark = getattr(parent, 'current_theme', 'dark') == 'dark'
+        tokens = _theme_tokens(parent)
         if toast_type == 'success':
             icon_name = 'check'
-            bg_color = "#34d399" if is_dark else "#059669"
+            accent_color = tokens['success']
         elif toast_type == 'warning':
             icon_name = 'warning'
-            bg_color = "#fbbf24" if is_dark else "#d97706"
+            accent_color = tokens['warning']
         elif toast_type == 'error':
             icon_name = 'clear'
-            bg_color = "#f87171" if is_dark else "#dc2626"
-        else: # info
+            accent_color = tokens['danger']
+        else:  # info
             icon_name = 'info'
-            bg_color = "#60a5fa" if is_dark else "#3b82f6"
+            accent_color = tokens['accent']
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(15, 10, 15, 10)
+        layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(10)
 
         icon_label = QLabel()
-        icon_pixmap = get_vector_icon(icon_name, is_dark, color_override="#ffffff").pixmap(20, 20)
+        icon_pixmap = get_vector_icon(icon_name, is_dark, color_override=accent_color).pixmap(18, 18)
         icon_label.setPixmap(icon_pixmap)
-        icon_label.setStyleSheet("background: transparent;")
-        
+        icon_label.setStyleSheet("background: transparent; border: none;")
+
         msg_label = QLabel(message)
         msg_label.setWordWrap(True)
-        msg_label.setStyleSheet("color: white; font-weight: bold; background: transparent;")
+        msg_label.setStyleSheet(
+            f"color: {tokens['text']}; font-weight: 600; font-size: 12px; background: transparent; border: none;"
+        )
 
         layout.addWidget(icon_label)
         layout.addWidget(msg_label, 1)
 
         self.setFixedWidth(320)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(f"""
             ToastNotification {{
-                background-color: {bg_color};
-                border-radius: 12px;
-                border: 1px solid rgba(255, 255, 255, 0.22);
+                background-color: {tokens['raised']};
+                border-radius: 8px;
+                border: 1px solid {tokens['line']};
+                border-left: 4px solid {accent_color};
             }}
         """)
-        
+
         self.pos_anim = QPropertyAnimation(self, b"pos")
         self.pos_anim.setDuration(300)
         self.pos_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -5222,6 +5257,11 @@ class ToastNotification(QWidget):
         self.opacity_anim.start()
 
         self.timer.start(3000)
+
+    def mousePressEvent(self, event):
+        self.timer.stop()
+        self.hide_toast()
+        event.accept()
 
     def hide_toast(self):
         if self._motion_reduced():
@@ -9671,7 +9711,7 @@ class MediaTagEditorDialog(QDialog):
         if not self.audio_paths and not self.image_paths:
             self.status_lbl.setText("None of the selected files support embedded tag writing.\n"
                                     "Audio needs mutagen and JPEG needs piexif — install with: pip install mutagen piexif")
-            self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
+            self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['danger']}; font-size: 11px;")
             for e in self._edits.values():
                 e.setEnabled(False)
             if self.save_btn is not None:
@@ -9689,21 +9729,21 @@ class MediaTagEditorDialog(QDialog):
                     self._edits[key].setText(str(vals[0]) if vals else "")
             except ImportError:
                 self.status_lbl.setText("mutagen is not installed — run: pip install mutagen")
-                self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
+                self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['danger']}; font-size: 11px;")
                 return
             except Exception as ex:
                 logger.warning("tag read failed for %s: %s", rep, ex)
         else:
             self._load_image_tags(rep)
         self.status_lbl.setText(f"Loaded from: {os.path.basename(rep)}")
-        self.status_lbl.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['muted']}; font-size: 11px;")
 
     def _load_image_tags(self, path):
         try:
             import piexif
         except ImportError:
             self.status_lbl.setText("piexif is not installed — run: pip install piexif")
-            self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
+            self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['danger']}; font-size: 11px;")
             return
         try:
             exif = piexif.load(path)
@@ -9798,7 +9838,7 @@ class MediaTagEditorDialog(QDialog):
         if fail:
             msg += f"\n\n{len(fail)} failed:\n" + "\n".join(fail[:8])
         self.status_lbl.setText(msg)
-        self.status_lbl.setStyleSheet("color: #34d399; font-size: 11px;" if not fail else "color: #fbbf24; font-size: 11px;")
+        self.status_lbl.setStyleSheet(f"color: {_theme_tokens(self)['success' if not fail else 'warning']}; font-size: 11px;")
         if ok:
             main_win = self.parent().window() if (self.parent() and hasattr(self.parent(), 'window')) else self.parent()
             if main_win and hasattr(main_win, 'show_toast'):
@@ -11477,7 +11517,7 @@ class MediaTab(QWidget):
                     errors += 1
                     error_msgs.append(f"{info.filename}: {e}")
                     status_item.setText("Auto Error")
-                    status_item.setForeground(QColor("#f87171"))
+                    status_item.setForeground(QColor(_theme_tokens(self)["danger"]))
                     status_item.setToolTip(str(e))
         finally:
             self._updating_table = False
@@ -11899,10 +11939,10 @@ class MediaTab(QWidget):
         is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark'
         if info.is_valid:
             status_item = NumericTableWidgetItem("Valid")
-            status_item.setForeground(QColor("#34d399") if is_dark else QColor("#059669"))
+            status_item.setForeground(QColor(_theme_tokens(self)["success"]))
         else:
             status_item = NumericTableWidgetItem("Unsupported")
-            status_item.setForeground(QColor("#f87171") if is_dark else QColor("#dc2626"))
+            status_item.setForeground(QColor(_theme_tokens(self)["danger"]))
             status_item.setToolTip(info.error_message)
         status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -12014,7 +12054,7 @@ class MediaTab(QWidget):
         preview_item = NumericTableWidgetItem("—")
         preview_item.setFlags(preview_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         preview_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        preview_item.setForeground(QColor("#7c7c9a"))
+        preview_item.setForeground(QColor(_theme_tokens(self)["muted"]))
 
         self.table.setItem(row, self.COL_PREVIEW, preview_item)
         _, row_h = self._thumb_dims()
@@ -12617,13 +12657,13 @@ class MediaTab(QWidget):
             if not is_complete or not new_name or target_display == current_display_name:
                 preview_item.setText("—")
                 preview_item.setFont(QFont(BASE_FONT_FAMILY, 10, QFont.Weight.Normal))
-                preview_item.setForeground(QColor("#7c7c9a") if is_dark else QColor("#64748b"))
+                preview_item.setForeground(QColor(_theme_tokens(self)["muted"]))
                 _gi = self._grid_item(info)
                 if _gi: _gi.setToolTip("")
             else:
                 preview_item.setText(f"➜  {target_display}")
                 preview_item.setFont(QFont(BASE_FONT_FAMILY, 10, QFont.Weight.Bold))
-                preview_item.setForeground(QColor("#34d399") if is_dark else QColor("#059669"))
+                preview_item.setForeground(QColor(_theme_tokens(self)["success"]))
                 _gi = self._grid_item(info)
                 if _gi: _gi.setToolTip(f"Rename to: {target_display}")
         finally:
@@ -13914,7 +13954,7 @@ class MediaTab(QWidget):
                             fname_item.setText(info.filename)
                             fname_item.setToolTip(dst)
                             status_item.setText("Renamed")
-                            status_item.setForeground(QColor("#6dd5ed"))
+                            status_item.setForeground(QColor(_theme_tokens(self)["accent"]))
                         finally:
                             self._updating_table = False
                         _gi = self._grid_item(info)
@@ -13946,7 +13986,7 @@ class MediaTab(QWidget):
                             self._updating_table = True
                             try:
                                 status_item.setText("Error")
-                                status_item.setForeground(QColor("#f87171"))
+                                status_item.setForeground(QColor(_theme_tokens(self)["danger"]))
                                 status_item.setToolTip(str(e))
                             finally:
                                 self._updating_table = False
@@ -14029,7 +14069,7 @@ class MediaTab(QWidget):
                             self.table.item(target_row, self.COL_FILENAME).setText(info.filename)
                             self.table.item(target_row, self.COL_FILENAME).setToolTip(src)
                             self.table.item(target_row, self.COL_STATUS).setText("Valid")
-                            self.table.item(target_row, self.COL_STATUS).setForeground(QColor("#34d399"))
+                            self.table.item(target_row, self.COL_STATUS).setForeground(QColor(_theme_tokens(self)["success"]))
                             _gi = self._grid_item(info)
                             if _gi: _gi.setText(info.filename)
                             self._update_date_items(target_row, info)
@@ -14125,7 +14165,7 @@ class MediaTab(QWidget):
                             self.table.item(target_row, self.COL_FILENAME).setText(info.filename)
                             self.table.item(target_row, self.COL_FILENAME).setToolTip(dst)
                             self.table.item(target_row, self.COL_STATUS).setText("Renamed")
-                            self.table.item(target_row, self.COL_STATUS).setForeground(QColor("#6dd5ed"))
+                            self.table.item(target_row, self.COL_STATUS).setForeground(QColor(_theme_tokens(self)["accent"]))
                             _gi = self._grid_item(info)
                             if _gi: _gi.setText(info.filename)
                             self._update_date_items(target_row, info)
@@ -14409,7 +14449,7 @@ class MediaTab(QWidget):
                 status_item = self.table.item(row, self.COL_STATUS)
                 if status_item:
                     status_item.setText(f"Dup Group {group_idx + 1}")
-                    status_item.setForeground(QColor("#f87171"))
+                    status_item.setForeground(QColor(_theme_tokens(self)["danger"]))
                     status_item.sort_key = group_idx
                 for col in range(self.table.columnCount()):
                     item = self.table.item(row, col)
@@ -14442,9 +14482,9 @@ class MediaTab(QWidget):
                     status_item = self.table.item(row, self.COL_STATUS)
                     if status_item:
                         if info.is_valid:
-                            status_item.setText("Valid"); status_item.setForeground(QColor("#34d399"))
+                            status_item.setText("Valid"); status_item.setForeground(QColor(_theme_tokens(self)["success"]))
                         else:
-                            status_item.setText("Unsupported"); status_item.setForeground(QColor("#f87171"))
+                            status_item.setText("Unsupported"); status_item.setForeground(QColor(_theme_tokens(self)["danger"]))
                         status_item.sort_key = None
                     for col in range(self.table.columnCount()):
                         item = self.table.item(row, col)
@@ -14859,9 +14899,9 @@ class MediaTab(QWidget):
         self.preview_stack.setMaximumHeight(240)
         self.preview_image = QLabel()
         self.preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_image.setStyleSheet("background: rgba(10, 10, 20, 0.6); border-radius: 8px;")
+        self.preview_image.setObjectName("inspectorMediaStage")
         self.video_widget = QVideoWidget()
-        self.video_widget.setStyleSheet("background: rgba(10, 10, 20, 0.6); border-radius: 8px;")
+        self.video_widget.setObjectName("inspectorMediaStage")
         self.no_preview_label = QLabel("Select a file to inspect")
         self.no_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.no_preview_label.setObjectName("inspectorPlaceholder")
@@ -14964,10 +15004,10 @@ class MediaTab(QWidget):
         rename_layout.setContentsMargins(8, 6, 8, 6)
         rename_layout.setSpacing(2)
         lbl_target = QLabel("Rename Preview:")
-        lbl_target.setStyleSheet("color: #7c7c9a; font-size: 10px; font-weight: 600; text-transform: uppercase;")
+        lbl_target.setObjectName("inspectorTargetLabel")
         self.insp_target_name = QLabel("—")
         self.insp_target_name.setWordWrap(True)
-        self.insp_target_name.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
+        self.insp_target_name.setStyleSheet(f"color: {_theme_tokens(self)['success']}; font-weight: bold; font-size: 11px;")
         rename_layout.addWidget(lbl_target)
         rename_layout.addWidget(self.insp_target_name)
         content_layout.addWidget(self.insp_rename_frame)
@@ -15190,15 +15230,17 @@ class MediaTab(QWidget):
         if hasattr(self, 'insp_rename_frame'):
             preview_item = self.table.item(row, self.COL_PREVIEW)
             p_text = preview_item.text().strip() if preview_item else ""
+            _tok = _theme_tokens(self)
             if p_text.startswith("➜  "):
-                self.insp_target_name.setText(p_text[3:])
-                self.insp_target_name.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
+                # Prefix is 2 chars ("→ "); p_text[3:] previously sliced off the first char of the target filename.
+                self.insp_target_name.setText(p_text[2:].lstrip())
+                self.insp_target_name.setStyleSheet(f"color: {_tok['success']}; font-weight: bold; font-size: 11px;")
             elif p_text and p_text != "—":
                 self.insp_target_name.setText(p_text)
-                self.insp_target_name.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
+                self.insp_target_name.setStyleSheet(f"color: {_tok['success']}; font-weight: bold; font-size: 11px;")
             else:
                 self.insp_target_name.setText("No changes pending")
-                self.insp_target_name.setStyleSheet("color: #7c7c9a; font-style: italic; font-size: 11px;")
+                self.insp_target_name.setStyleSheet(f"color: {_tok['muted']}; font-style: italic; font-size: 11px;")
             self.insp_rename_frame.setVisible(True)
 
         # Show quick actions
@@ -15441,10 +15483,10 @@ class MediaTab(QWidget):
             if preview_item:
                 if preview_item.text() != "—":
                     preview_item.setFont(preview_bold_font)
-                    preview_item.setForeground(QColor("#34d399") if is_dark else QColor("#059669"))
+                    preview_item.setForeground(QColor(_theme_tokens(self)["success"]))
                 else:
                     preview_item.setFont(preview_norm_font)
-                    preview_item.setForeground(QColor("#7c7c9a") if is_dark else QColor("#64748b"))
+                    preview_item.setForeground(QColor(_theme_tokens(self)["muted"]))
 
     def keyPressEvent(self, event):
         if self.view_stack.currentIndex() == 0:  # table view
@@ -15652,18 +15694,44 @@ class MediaFlowWindow(QMainWindow):
             self._center_on_screen()
 
     def show_toast(self, message, toast_type='info'):
+        # Prune any deleted/closed toasts safely before computing stack layout.
+        alive = []
+        for t in self._active_toasts:
+            try:
+                if t.isVisible():
+                    alive.append(t)
+            except RuntimeError:
+                pass
+        self._active_toasts = alive
+
+        # Cap visible stack to 4 notifications so rapid bursts stay clean.
+        while len(self._active_toasts) >= 4:
+            oldest = self._active_toasts.pop(0)
+            try:
+                oldest.hide_toast()
+            except RuntimeError:
+                pass
+
         toast = ToastNotification(message, toast_type, parent=self)
+        toast.adjustSize()
         self._active_toasts.append(toast)
 
-        start_y = self.height() - 20 - toast.sizeHint().height()
-        
+        toast_h = max(40, toast.sizeHint().height())
+        toast_w = toast.width() or toast.sizeHint().width()
+        start_y = self.height() - 20 - toast_h
+
         for t in reversed(self._active_toasts[:-1]):
-            if t.isVisible():
-                start_y -= t.height() + 10
-                
+            try:
+                if t.isVisible():
+                    start_y -= (t.height() or toast_h) + 10
+            except RuntimeError:
+                pass
+
+        start_y = max(16, start_y)
+        start_x = max(16, self.width() - toast_w - 20)
         # Map window-relative coordinates to global screen coordinates for top-level Tool window
-        target_pos = self.mapToGlobal(QPoint(self.width() - toast.sizeHint().width() - 20, start_y))
-        
+        target_pos = self.mapToGlobal(QPoint(start_x, start_y))
+
         toast.destroyed.connect(lambda: self._active_toasts.remove(toast) if toast in self._active_toasts else None)
         toast.show_toast(target_pos)
 

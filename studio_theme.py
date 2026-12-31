@@ -61,6 +61,7 @@ QMainWindow, QDialog, QMessageBox { background: $canvas; }
 QLabel:disabled, QCheckBox:disabled, QRadioButton:disabled { color: $disabled; }
 QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
 QSplitter::handle { background: $line; }
+QSplitter::handle:hover { background: $accent; }
 QToolTip { background: $raised; color: $text; border: 1px solid $line; padding: 6px 9px; font-size: 12px; }
 
 #sidebar { background: $sidebar; border-right: 1px solid $line; }
@@ -162,6 +163,7 @@ QTableWidget::item:selected, QTreeView::item:selected, QListView::item:selected 
 QHeaderView, QTableCornerButton::section { background: $raised; border: none; }
 QHeaderView::section { background: $raised; color: $muted; font-size: 11px; font-weight: 600;
     padding: 7px; border: none; border-bottom: 1px solid $line; border-right: 1px solid $subtle; }
+QHeaderView::section:hover { background: $hover; color: $text; }
 QListWidget#libraryGrid { background: $canvas; padding: 7px; }
 QListWidget#libraryGrid::item { color: $text; background: $surface; border: 1px solid $line;
     border-radius: 4px; margin: 4px; padding: 7px; }
@@ -179,4 +181,19 @@ QProgressBar::chunk { background: $accent; border-radius: 2px; }
 QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: $line; }
 QSlider::sub-page:horizontal { background: $accent; border-radius: 2px; }
 QSlider::handle:horizontal { background: $text; width: 10px; margin: -4px 0px; border-radius: 5px; }
+QSlider::handle:horizontal:hover { background: $accent; }
+QCheckBox::indicator, QRadioButton::indicator {
+    width: 15px; height: 15px; background: $surface; border: 1px solid $line;
+}
+QCheckBox::indicator { border-radius: 3px; }
+QRadioButton::indicator { border-radius: 8px; }
+QCheckBox::indicator:hover, QRadioButton::indicator:hover { border-color: $accent; }
+QCheckBox::indicator:checked, QRadioButton::indicator:checked {
+    background: $accent; border-color: $accent;
+}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+    background: $canvas; border-color: $subtle;
+}
+#inspectorMediaStage { background: $raised; border: 1px solid $subtle; border-radius: 6px; }
+#inspectorTargetLabel { color: $muted; font-size: 10px; font-weight: 600; text-transform: uppercase; }
 """)
