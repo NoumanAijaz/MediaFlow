@@ -5430,6 +5430,8 @@ def load_image_pixmap(filepath: str) -> QPixmap:
 
 class ImageDisplayWidget(QWidget):
     """Flicker-free, responsive image display widget with smooth scaling, zoom, pan, and rotation."""
+    zoom_changed = pyqtSignal(float)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pixmap = QPixmap()
@@ -5446,6 +5448,7 @@ class ImageDisplayWidget(QWidget):
         self._rotation_deg = 0
         self._zoom_factor = 1.0
         self._pan_offset = QPointF(0, 0)
+        self.zoom_changed.emit(self._zoom_factor)
         self.update()
 
     def pixmap(self) -> QPixmap:
@@ -5467,6 +5470,7 @@ class ImageDisplayWidget(QWidget):
         self._zoom_factor = 1.0
         self._pan_offset = QPointF(0, 0)
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.zoom_changed.emit(self._zoom_factor)
         self.update()
 
     def zoom_in(self):
@@ -5474,6 +5478,7 @@ class ImageDisplayWidget(QWidget):
         if new_zoom != self._zoom_factor:
             self._zoom_factor = new_zoom
             self.setCursor(Qt.CursorShape.OpenHandCursor if self._zoom_factor > 1.05 else Qt.CursorShape.ArrowCursor)
+            self.zoom_changed.emit(self._zoom_factor)
             self.update()
 
     def zoom_out(self):
@@ -5483,6 +5488,7 @@ class ImageDisplayWidget(QWidget):
             if self._zoom_factor <= 1.05:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
                 self._pan_offset = QPointF(0, 0)
+            self.zoom_changed.emit(self._zoom_factor)
             self.update()
 
     def wheelEvent(self, event):
@@ -5497,6 +5503,7 @@ class ImageDisplayWidget(QWidget):
                 else:
                     self.setCursor(Qt.CursorShape.ArrowCursor)
                     self._pan_offset = QPointF(0, 0)
+                self.zoom_changed.emit(self._zoom_factor)
                 self.update()
         event.accept()
 
@@ -5540,7 +5547,7 @@ class ImageDisplayWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if self._pixmap.isNull():
-            painter.setPen(QColor("#9ca3af"))
+            painter.setPen(QColor(_theme_tokens(self)["muted"]))
             painter.setFont(QFont(BASE_FONT_FAMILY, 12))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Failed to load image.")
             return
@@ -5578,10 +5585,11 @@ class ImageDisplayWidget(QWidget):
 
 
 class NativeImagePlayerWindow(QMainWindow):
-    def __init__(self, filepath, parent=None):
+    def __init__(self, filepath, parent=None, image_pool=None):
         super().__init__(parent)
+        self.parent_window = parent
+        self._explicit_pool = [os.path.abspath(p) for p in image_pool] if image_pool else None
         self.filepath = os.path.abspath(filepath)
-        self.setWindowTitle(f"MediaFlow Image Viewer — {os.path.basename(self.filepath)}")
         self.setWindowFlags(Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
@@ -5591,7 +5599,7 @@ class NativeImagePlayerWindow(QMainWindow):
         self._orig_pixmap = load_image_pixmap(self.filepath)
 
         # Smart initial window sizing matching image aspect ratio
-        init_w, init_h = 800, 600
+        init_w, init_h = 840, 620
         if not self._orig_pixmap.isNull():
             pw, ph = self._orig_pixmap.width(), self._orig_pixmap.height()
             screen = QGuiApplication.primaryScreen()
@@ -5600,24 +5608,211 @@ class NativeImagePlayerWindow(QMainWindow):
                 max_w = int(avail.width() * 0.85)
                 max_h = int(avail.height() * 0.85)
                 scaled = QSize(pw, ph).scaled(QSize(min(max_w, 1400), min(max_h, 900)), Qt.AspectRatioMode.KeepAspectRatio)
-                init_w = max(500, scaled.width())
-                init_h = max(400, scaled.height())
+                init_w = max(560, scaled.width())
+                init_h = max(440, scaled.height() + 44)
         self.resize(init_w, init_h)
 
         central = QWidget(self)
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self.display = ImageDisplayWidget(central)
-        self.display.setPixmap(self._orig_pixmap)
         layout.addWidget(self.display, 1)
 
+        # Sleek bottom HUD bar (navigation, dimensions, zoom %, rotate, fullscreen)
+        self.hud_bar = QFrame(central)
+        self.hud_bar.setObjectName("viewerHudBar")
+        self.hud_bar.setFixedHeight(44)
+        hud_lay = QHBoxLayout(self.hud_bar)
+        hud_lay.setContentsMargins(12, 4, 12, 4)
+        hud_lay.setSpacing(6)
+
+        self.btn_prev = QPushButton(self.hud_bar)
+        self.btn_prev.setFixedSize(28, 28)
+        self.btn_prev.setIcon(get_vector_icon('prev', is_dark))
+        self.btn_prev.setToolTip("Previous Image (Left / PageUp)")
+        self.btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_prev.clicked.connect(self.show_previous_image)
+        hud_lay.addWidget(self.btn_prev)
+
+        self.btn_next = QPushButton(self.hud_bar)
+        self.btn_next.setFixedSize(28, 28)
+        self.btn_next.setIcon(get_vector_icon('next', is_dark))
+        self.btn_next.setToolTip("Next Image (Right / PageDown)")
+        self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_next.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_next.clicked.connect(self.show_next_image)
+        hud_lay.addWidget(self.btn_next)
+
+        self.meta_label = QLabel("", self.hud_bar)
+        self.meta_label.setObjectName("viewerHudMeta")
+        hud_lay.addWidget(self.meta_label, 1)
+
+        self.btn_zoom_out = QPushButton("−", self.hud_bar)
+        self.btn_zoom_out.setFixedSize(28, 28)
+        self.btn_zoom_out.setToolTip("Zoom Out (-)")
+        self.btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_out.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_zoom_out.clicked.connect(self.display.zoom_out)
+        hud_lay.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_reset = QPushButton("100%", self.hud_bar)
+        self.btn_zoom_reset.setFixedHeight(28)
+        self.btn_zoom_reset.setMinimumWidth(52)
+        self.btn_zoom_reset.setToolTip("Reset Zoom (R / Double-Click)")
+        self.btn_zoom_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_zoom_reset.clicked.connect(self.display.reset_zoom)
+        hud_lay.addWidget(self.btn_zoom_reset)
+
+        self.btn_zoom_in = QPushButton("+", self.hud_bar)
+        self.btn_zoom_in.setFixedSize(28, 28)
+        self.btn_zoom_in.setToolTip("Zoom In (+)")
+        self.btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_in.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_zoom_in.clicked.connect(self.display.zoom_in)
+        hud_lay.addWidget(self.btn_zoom_in)
+
+        self.btn_rot_ccw = QPushButton("↺", self.hud_bar)
+        self.btn_rot_ccw.setFixedSize(28, 28)
+        self.btn_rot_ccw.setToolTip("Rotate 90° Counter-Clockwise ([)")
+        self.btn_rot_ccw.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rot_ccw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_rot_ccw.clicked.connect(self.display.rotate_counter_clockwise)
+        hud_lay.addWidget(self.btn_rot_ccw)
+
+        self.btn_rot_cw = QPushButton("↻", self.hud_bar)
+        self.btn_rot_cw.setFixedSize(28, 28)
+        self.btn_rot_cw.setToolTip("Rotate 90° Clockwise (])")
+        self.btn_rot_cw.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rot_cw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_rot_cw.clicked.connect(self.display.rotate_clockwise)
+        hud_lay.addWidget(self.btn_rot_cw)
+
+        self.btn_fullscreen = QPushButton(self.hud_bar)
+        self.btn_fullscreen.setFixedSize(28, 28)
+        self.btn_fullscreen.setIcon(get_vector_icon('preview', is_dark))
+        self.btn_fullscreen.setToolTip("Toggle Fullscreen (F)")
+        self.btn_fullscreen.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fullscreen.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
+        hud_lay.addWidget(self.btn_fullscreen)
+
+        self.btn_folder = QPushButton(self.hud_bar)
+        self.btn_folder.setFixedSize(28, 28)
+        self.btn_folder.setIcon(get_vector_icon('folder', is_dark))
+        self.btn_folder.setToolTip("Open Containing Folder")
+        self.btn_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_folder.clicked.connect(self._open_containing_folder)
+        hud_lay.addWidget(self.btn_folder)
+
+        layout.addWidget(self.hud_bar)
+
+        self.display.zoom_changed.connect(self._on_zoom_changed)
+        self.display.setPixmap(self._orig_pixmap)
+        self._update_hud_meta()
+
+    def _get_image_pool(self) -> list[str]:
+        if self._explicit_pool:
+            return [p for p in self._explicit_pool if os.path.isfile(p)]
+        if self.parent_window and hasattr(self.parent_window, 'stacked_widget'):
+            tab = self.parent_window.stacked_widget.currentWidget()
+            if tab and hasattr(tab, 'table') and hasattr(tab, 'media_infos'):
+                pool = []
+                for row in range(tab.table.rowCount()):
+                    if tab.table.isRowHidden(row):
+                        continue
+                    item = tab.table.item(row, tab.COL_FILENAME)
+                    info = item.data(Qt.ItemDataRole.UserRole) if item else None
+                    if info and info.media_type == 'image' and os.path.isfile(info.filepath):
+                        pool.append(os.path.abspath(info.filepath))
+                if pool:
+                    return pool
+        # Standalone fallback: sibling images in the same folder
+        folder = os.path.dirname(self.filepath)
+        if os.path.isdir(folder):
+            try:
+                siblings = sorted(
+                    os.path.join(folder, f)
+                    for f in os.listdir(folder)
+                    if os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS
+                    and os.path.isfile(os.path.join(folder, f))
+                )
+                if siblings:
+                    return [os.path.abspath(p) for p in siblings]
+            except OSError:
+                pass
+        return [self.filepath]
+
+    def _load_image(self, filepath: str):
+        self.filepath = os.path.abspath(filepath)
+        self._orig_pixmap = load_image_pixmap(self.filepath)
+        self.display.setPixmap(self._orig_pixmap)
+        self._update_hud_meta()
+
+    def _update_hud_meta(self):
+        pool = self._get_image_pool()
+        norm_cur = os.path.normcase(self.filepath)
+        idx = next((i for i, p in enumerate(pool) if os.path.normcase(p) == norm_cur), -1)
+        pos_str = f"{idx + 1} / {len(pool)}" if idx >= 0 and len(pool) > 1 else ""
+        dims_str = f"{self._orig_pixmap.width()}×{self._orig_pixmap.height()}" if not self._orig_pixmap.isNull() else "Unreadable"
+        parts = [p for p in (pos_str, dims_str, os.path.basename(self.filepath)) if p]
+        self.meta_label.setText("  ·  ".join(parts))
+        self.setWindowTitle(f"MediaFlow Image Viewer — {os.path.basename(self.filepath)}")
+        can_nav = len(pool) > 1
+        self.btn_prev.setEnabled(can_nav)
+        self.btn_next.setEnabled(can_nav)
+
+    def _on_zoom_changed(self, factor: float):
+        self.btn_zoom_reset.setText(f"{int(round(factor * 100))}%")
+
+    def show_previous_image(self):
+        pool = self._get_image_pool()
+        if len(pool) <= 1:
+            return
+        norm_cur = os.path.normcase(self.filepath)
+        idx = next((i for i, p in enumerate(pool) if os.path.normcase(p) == norm_cur), 0)
+        self._load_image(pool[(idx - 1) % len(pool)])
+
+    def show_next_image(self):
+        pool = self._get_image_pool()
+        if len(pool) <= 1:
+            return
+        norm_cur = os.path.normcase(self.filepath)
+        idx = next((i for i, p in enumerate(pool) if os.path.normcase(p) == norm_cur), -1)
+        self._load_image(pool[(idx + 1) % len(pool)])
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
 
     def keyPressEvent(self, event):
         key = event.key()
         if key == Qt.Key.Key_Escape:
-            self.close()
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.close()
+        elif key == Qt.Key.Key_F:
+            self.toggle_fullscreen()
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
+            self.show_previous_image()
+        elif key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
+            self.show_next_image()
+        elif key == Qt.Key.Key_Home:
+            pool = self._get_image_pool()
+            if pool:
+                self._load_image(pool[0])
+        elif key == Qt.Key.Key_End:
+            pool = self._get_image_pool()
+            if pool:
+                self._load_image(pool[-1])
         elif key == Qt.Key.Key_R:
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -5641,7 +5836,13 @@ class NativeImagePlayerWindow(QMainWindow):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        is_dark = getattr(self.parent(), 'current_theme', 'dark') == 'dark' if self.parent() else True
+        is_dark = getattr(self.parent_window, 'current_theme', 'dark') == 'dark' if self.parent_window else True
+
+        act_prev = menu.addAction(get_vector_icon('prev', is_dark), "Previous Image (Left)")
+        act_prev.triggered.connect(self.show_previous_image)
+        act_next = menu.addAction(get_vector_icon('next', is_dark), "Next Image (Right)")
+        act_next.triggered.connect(self.show_next_image)
+        menu.addSeparator()
 
         act_reset = menu.addAction("Reset Zoom (Double-Click / R)")
         act_reset.triggered.connect(self.display.reset_zoom)
@@ -5651,6 +5852,9 @@ class NativeImagePlayerWindow(QMainWindow):
 
         act_rot_ccw = menu.addAction("Rotate 90° Counter-Clockwise ([)")
         act_rot_ccw.triggered.connect(self.display.rotate_counter_clockwise)
+
+        act_fs = menu.addAction(get_vector_icon('preview', is_dark), "Toggle Fullscreen (F)")
+        act_fs.triggered.connect(self.toggle_fullscreen)
 
         menu.addSeparator()
         act_folder = menu.addAction(get_vector_icon('folder', is_dark), "Open Containing Folder")
@@ -5687,6 +5891,12 @@ class NativeImagePlayerWindow(QMainWindow):
     def closeEvent(self, event):
         if hasattr(self, 'display') and self.display:
             self.display.setPixmap(QPixmap())
+        if getattr(self, 'parent_window', None) and hasattr(self.parent_window, '_native_players'):
+            try:
+                if self in self.parent_window._native_players:
+                    self.parent_window._native_players.remove(self)
+            except Exception:
+                pass
         super().closeEvent(event)
 
 _TRANSPORT_STYLE = """
@@ -6863,6 +7073,29 @@ class NativeVideoPlayerWindow(QMainWindow):
         self.btn_random_time.clicked.connect(self.randomize_current_time)
         buttons_layout.addWidget(self.btn_random_time)
 
+        # Playback speed pill (cycles 0.5x -> 2x)
+        self._playback_rates = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+        self._playback_rate_idx = 2
+        self.btn_speed = QPushButton("1x", self.controls_widget)
+        self.btn_speed.setObjectName("speedPillBtn")
+        self.btn_speed.setFixedHeight(28)
+        self.btn_speed.setMinimumWidth(44)
+        self.btn_speed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_speed.setToolTip("Cycle Playback Speed (< / > / Backspace)")
+        self.btn_speed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_speed.clicked.connect(self.cycle_playback_speed)
+        buttons_layout.addWidget(self.btn_speed)
+
+        # Instant Frame Snapshot button
+        self.btn_snapshot = QPushButton("Snap", self.controls_widget)
+        self.btn_snapshot.setObjectName("shuffleAction")
+        self.btn_snapshot.setFixedHeight(28)
+        self.btn_snapshot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_snapshot.setToolTip("Save Current Frame Snapshot as PNG (S)")
+        self.btn_snapshot.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_snapshot.clicked.connect(self.save_snapshot)
+        buttons_layout.addWidget(self.btn_snapshot)
+
         # Fullscreen button
         self.btn_fullscreen = QPushButton(self.controls_widget)
         self.btn_fullscreen.setFixedSize(30, 30)
@@ -6875,7 +7108,21 @@ class NativeVideoPlayerWindow(QMainWindow):
         
         controls_layout.addLayout(buttons_layout)
         layout.addWidget(self.controls_widget)
-        
+
+        # Floating OSD feedback pill (auto-hides after 1.1s)
+        self._osd_label = QLabel("", self)
+        self._osd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._osd_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._osd_label.setStyleSheet(
+            "background: rgba(20, 24, 28, 215); color: #E7ECEB; "
+            "border: 1px solid rgba(129, 201, 187, 140); border-radius: 6px; "
+            "padding: 6px 14px; font-size: 13px; font-weight: 600;"
+        )
+        self._osd_label.hide()
+        self._osd_timer = QTimer(self)
+        self._osd_timer.setSingleShot(True)
+        self._osd_timer.timeout.connect(self._osd_label.hide)
+
         # Player setup
         self.player = QMediaPlayer(self)
         self.audio_output = _SystemAudioOutput(self)
@@ -7308,19 +7555,135 @@ class NativeVideoPlayerWindow(QMainWindow):
             self.player.setPosition(pending)
             self._pending_seek_pos = None
 
+    def _show_osd(self, text: str, duration_ms: int = 1100):
+        if not hasattr(self, '_osd_label') or self._osd_label is None:
+            return
+        self._osd_label.setText(text)
+        self._osd_label.adjustSize()
+        x = max(12, (self.width() - self._osd_label.width()) // 2)
+        self._osd_label.move(x, 22)
+        self._osd_label.show()
+        self._osd_label.raise_()
+        self._osd_timer.start(duration_ms)
+
+    def set_playback_speed(self, rate: float):
+        rates = self._playback_rates
+        best_idx = min(range(len(rates)), key=lambda i: abs(rates[i] - float(rate)))
+        self._playback_rate_idx = best_idx
+        chosen = rates[best_idx]
+        try:
+            self.player.setPlaybackRate(chosen)
+        except Exception:
+            pass
+        label = f"{chosen:g}x"
+        if hasattr(self, 'btn_speed'):
+            self.btn_speed.setText(label)
+        self._show_osd(f"Speed {label}")
+
+    def cycle_playback_speed(self):
+        next_idx = (self._playback_rate_idx + 1) % len(self._playback_rates)
+        self.set_playback_speed(self._playback_rates[next_idx])
+
+    def adjust_playback_speed(self, delta: int):
+        new_idx = max(0, min(len(self._playback_rates) - 1, self._playback_rate_idx + delta))
+        self.set_playback_speed(self._playback_rates[new_idx])
+
+    def step_frame(self, direction: int = 1):
+        """Step backward (-1) or forward (+1) by ~1 frame (33 ms) while paused."""
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        step_ms = 33
+        dur = self.player.duration()
+        cur = self.player.position()
+        target = max(0, cur + (step_ms if direction >= 0 else -step_ms))
+        if dur > 0:
+            target = min(dur, target)
+        self.player.setPosition(target)
+        self._show_osd("Frame +1" if direction >= 0 else "Frame -1", 700)
+        self.show_controls_temporarily()
+
+    def save_snapshot(self, output_dir: str | None = None) -> str | None:
+        """Capture the current video frame as a lossless PNG."""
+        pos_ms = max(0, int(self.player.position()))
+        stem = os.path.splitext(os.path.basename(self.filepath))[0] if getattr(self, 'filepath', '') else "video"
+        s_total = pos_ms // 1000
+        hh, mm, ss = s_total // 3600, (s_total % 3600) // 60, s_total % 60
+        ms_part = pos_ms % 1000
+        filename = f"{stem}_snap_{hh:02d}{mm:02d}{ss:02d}_{ms_part:03d}.png"
+
+        if output_dir:
+            snap_dir = output_dir
+        else:
+            base_dir = os.path.dirname(self.filepath) if getattr(self, 'filepath', '') else os.path.expanduser("~")
+            snap_dir = os.path.join(base_dir, "Snapshots")
+            try:
+                os.makedirs(snap_dir, exist_ok=True)
+            except OSError:
+                snap_dir = os.path.join(os.path.expanduser("~"), "Pictures", "MediaFlow Snapshots")
+        try:
+            os.makedirs(snap_dir, exist_ok=True)
+        except OSError:
+            self._show_osd("Snapshot failed (cannot create folder)", 1800)
+            return None
+
+        out_path = os.path.join(snap_dir, filename)
+        saved = False
+        if getattr(self, 'filepath', '') and os.path.isfile(self.filepath):
+            cap = None
+            try:
+                cv2 = _get_cv2()
+                cap = cv2.VideoCapture(self.filepath)
+                if cap.isOpened():
+                    cap.set(cv2.CAP_PROP_POS_MSEC, float(pos_ms))
+                    ok, frame = cap.read()
+                    if ok and frame is not None and frame.size > 0:
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        h, w, ch = rgb.shape
+                        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+                        saved = qimg.save(out_path, "PNG")
+            except Exception as e:
+                logger.debug("OpenCV snapshot fallback to widget grab: %s", e)
+            finally:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+        if not saved and hasattr(self, 'video_widget') and self.video_widget is not None:
+            try:
+                pix = self.video_widget.grab()
+                if not pix.isNull():
+                    saved = pix.save(out_path, "PNG")
+            except Exception:
+                saved = False
+        if saved:
+            self._show_osd(f"Snapshot saved: {filename}", 1600)
+            return out_path
+        self._show_osd("Snapshot failed", 1500)
+        return None
+
     def contextMenuEvent(self, event):
         is_dark = getattr(self.parent_window, 'current_theme', 'dark') == 'dark' if self.parent_window else True
         menu = QMenu(self)
-        act_prev = menu.addAction(get_vector_icon('prev', is_dark), "⏮ Previous Video (P / PageUp)")
+        act_prev = menu.addAction(get_vector_icon('prev', is_dark), "Previous Video (P / PageUp)")
         act_prev.triggered.connect(self.play_previous_file)
-        act_play = menu.addAction(get_vector_icon('play', is_dark), "⏯ Play / Pause (Space)")
+        act_play = menu.addAction(get_vector_icon('play', is_dark), "Play / Pause (Space)")
         act_play.triggered.connect(self._toggle_playback)
-        act_next = menu.addAction(get_vector_icon('next', is_dark), "⏭ Next Video (N / PageDown)")
+        act_next = menu.addAction(get_vector_icon('next', is_dark), "Next Video (N / PageDown)")
         act_next.triggered.connect(self.play_next_file)
         menu.addSeparator()
-        act_rand_file = menu.addAction(get_vector_icon('shuffle', is_dark), "🎲 Random Video File (R)")
+        speed_menu = menu.addMenu("Playback Speed")
+        for r in self._playback_rates:
+            act_r = speed_menu.addAction(f"{r:g}x")
+            act_r.setCheckable(True)
+            act_r.setChecked(abs(self._playback_rates[self._playback_rate_idx] - r) < 1e-6)
+            act_r.triggered.connect(lambda _chk=False, rate=r: self.set_playback_speed(rate))
+        act_snap = menu.addAction("Save Frame Snapshot (S)")
+        act_snap.triggered.connect(self.save_snapshot)
+        menu.addSeparator()
+        act_rand_file = menu.addAction(get_vector_icon('shuffle', is_dark), "Random Video File (R)")
         act_rand_file.triggered.connect(self.play_random_file)
-        act_rand_time = menu.addAction(get_vector_icon('sync', is_dark), "⏱ Random Timestamp (T)")
+        act_rand_time = menu.addAction(get_vector_icon('sync', is_dark), "Random Timestamp (T)")
         act_rand_time.triggered.connect(self.randomize_current_time)
         menu.addSeparator()
         act_mute = menu.addAction(get_vector_icon('mute', is_dark), "Mute / Unmute (M)")
@@ -7384,7 +7747,20 @@ class NativeVideoPlayerWindow(QMainWindow):
             self.toggle_fullscreen()
         elif key == Qt.Key.Key_M:
             self._toggle_mute()
+            self._show_osd("Muted" if self.audio_output.isMuted() else "Unmuted", 900)
             self.show_controls_temporarily()
+        elif key == Qt.Key.Key_Greater or (key == Qt.Key.Key_Period and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)):
+            self.adjust_playback_speed(1)
+        elif key == Qt.Key.Key_Less or (key == Qt.Key.Key_Comma and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)):
+            self.adjust_playback_speed(-1)
+        elif key == Qt.Key.Key_Backspace:
+            self.set_playback_speed(1.0)
+        elif key == Qt.Key.Key_Period:
+            self.step_frame(1)
+        elif key == Qt.Key.Key_Comma:
+            self.step_frame(-1)
+        elif key == Qt.Key.Key_S:
+            self.save_snapshot()
         elif key in (Qt.Key.Key_BracketRight,):
             dur = self.player.duration()
             target = self.player.position() + 5000
