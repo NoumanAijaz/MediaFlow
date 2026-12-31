@@ -242,13 +242,18 @@ def test_studio_theme_includes_polished_selectors():
 
 def test_safe_single_shot_ignores_deleted_owner(qapp):
     """_safe_single_shot must not crash when its owner QObject is deleted before firing."""
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    from PyQt6.QtTest import QTest
+
     called = []
     owner = QLabel("temp")
     mf._safe_single_shot(10, owner, lambda: called.append(True))
     owner.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
+    assert sip.isdeleted(owner)
     # Wait briefly to let timer fire safely without raising RuntimeError
-    from PyQt6.QtTest import QTest
     QTest.qWait(30)
     assert called == []
 
@@ -403,11 +408,11 @@ def test_native_image_player_folder_browse_zoom_hud_and_cleanup(qtbot, tmp_path)
     viewer.display.reset_zoom()
     assert viewer.btn_zoom_reset.text() == "100%"
 
-    # Fullscreen toggle
+    # Fullscreen toggle (window state change can be async on offscreen QPA)
     viewer.toggle_fullscreen()
-    assert viewer.isFullScreen()
+    qtbot.waitUntil(viewer.isFullScreen, timeout=1000)
     viewer.toggle_fullscreen()
-    assert not viewer.isFullScreen()
+    qtbot.waitUntil(lambda: not viewer.isFullScreen(), timeout=1000)
 
     # Cleanup removes viewer from parent_window._native_players if registered
     class _DummyParent:
