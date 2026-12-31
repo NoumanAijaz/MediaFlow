@@ -1,13 +1,15 @@
 """
 MediaFlow Build Script
 Run this to compile mediaflow.py into a standalone .exe
-Usage: python build.py   (or: venv\\Scripts\\python.exe build.py)
+Usage: python build.py [--onedir | --onefile]   (or: venv\\Scripts\\python.exe build.py --onedir)
 
 NOTE: The build MUST run inside the project venv — PyInstaller can only bundle
 packages that are importable by the interpreter running the analysis. Building
 with a bare system Python silently produces an exe missing cv2/PyQt6 extras.
 """
 
+import argparse
+import shutil
 import subprocess
 import sys
 import os
@@ -73,15 +75,37 @@ def preflight_check(cmd_prefix):
         sys.exit(1)
 
 
-def ensure_output_unlocked(script_dir):
-    """Abort early if dist\\MediaFlow.exe is locked by a running instance.
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Build MediaFlow into a Windows executable via PyInstaller."
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--onedir",
+        action="store_true",
+        help="Bundle into dist/MediaFlow/ directory (much faster startup: no temp extraction per launch).",
+    )
+    mode.add_argument(
+        "--onefile",
+        action="store_true",
+        help="Bundle into a single dist/MediaFlow.exe file (default; slower startup due to temp extraction).",
+    )
+    return parser.parse_args([] if argv is None else argv)
+
+
+def ensure_output_unlocked(script_dir, *, onedir=False):
+    """Abort early if the previous MediaFlow.exe is locked by a running instance.
 
     PyInstaller only fails on this at the very END of a ~90s build
     (PermissionError removing the old exe), which is confusing. Detect it up
     front — the usual culprit is a still-running MediaFlow.exe (e.g. an error
     dialog left open from a previous broken build).
     """
-    exe_path = os.path.join(script_dir, "dist", "MediaFlow.exe")
+    exe_path = (
+        os.path.join(script_dir, "dist", "MediaFlow", "MediaFlow.exe")
+        if onedir
+        else os.path.join(script_dir, "dist", "MediaFlow.exe")
+    )
     if not os.path.exists(exe_path):
         return
     try:
@@ -167,7 +191,9 @@ def ensure_smtc_dll(script_dir):
     return None
 
 
-def main():
+def main(argv=None):
+    args = parse_args(argv)
+    onedir = bool(args.onedir)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cmd_prefix = find_build_python(script_dir)
 
@@ -177,7 +203,7 @@ def main():
     preflight_check(cmd_prefix)
 
     # Fail fast if the previous exe is locked instead of failing at the end
-    ensure_output_unlocked(script_dir)
+    ensure_output_unlocked(script_dir, onedir=onedir)
 
     rust_binary = None
     rust_candidates = [
@@ -195,13 +221,16 @@ def main():
 
     cmd = cmd_prefix + [
         "-m", "PyInstaller",
-        "--onefile",
+        "--onedir" if onedir else "--onefile",
+        "--noconfirm",
         "--windowed",
         "--name", "MediaFlow",
         "--add-data", f"logo.png{os.pathsep}.",
         "--add-data", f"logo.ico{os.pathsep}.",
         "--add-data", f"assets/library-cover.jpg{os.pathsep}assets",
         "--icon", "logo.ico",
+        "--hidden-import", "cv2",
+        "--hidden-import", "numpy",
         "--exclude-module", "PyQt6.QtWebEngineWidgets",
         "--exclude-module", "PyQt6.QtWebEngineCore",
         "--exclude-module", "PyQt6.QtWebEngine",
@@ -231,13 +260,39 @@ def main():
         print(f"\nCommand: {' '.join(cmd)}\n")
         result = subprocess.run(cmd, cwd=script_dir, env=packaging_environment(cmd_prefix[0]))
         if staging and result.returncode == 0:
-            os.replace(os.path.join(staging, "MediaFlow.exe"), os.path.join(dist_dir, "MediaFlow.exe"))
+            if onedir:
+                target_dir = os.path.join(dist_dir, "MediaFlow")
+                staged_dir = os.path.join(staging, "MediaFlow")
+                backup_dir = os.path.join(dist_dir, "MediaFlow.old")
+                if os.path.exists(backup_dir):
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                moved_old = False
+                try:
+                    if os.path.exists(target_dir):
+                        os.replace(target_dir, backup_dir)
+                        moved_old = True
+                    os.replace(staged_dir, target_dir)
+                except Exception:
+                    if moved_old and not os.path.exists(target_dir) and os.path.exists(backup_dir):
+                        os.replace(backup_dir, target_dir)
+                    raise
+                else:
+                    if moved_old:
+                        shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                os.replace(os.path.join(staging, "MediaFlow.exe"), os.path.join(dist_dir, "MediaFlow.exe"))
 
     if result.returncode == 0:
-        exe_path = os.path.join(script_dir, "dist", "MediaFlow.exe")
+        exe_path = (
+            os.path.join(script_dir, "dist", "MediaFlow", "MediaFlow.exe")
+            if onedir
+            else os.path.join(script_dir, "dist", "MediaFlow.exe")
+        )
         print("\n" + "=" * 50)
         print("  [SUCCESS] Build successful!")
         print(f"  Output: {exe_path}")
+        if not onedir:
+            print("  Tip: Use `python build.py --onedir` for much faster app startup.")
         print("=" * 50)
     else:
         print("\n  [FAILED] Build failed.")
@@ -245,4 +300,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

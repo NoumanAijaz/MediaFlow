@@ -251,3 +251,88 @@ def test_safe_single_shot_ignores_deleted_owner(qapp):
     from PyQt6.QtTest import QTest
     QTest.qWait(30)
     assert called == []
+
+
+# ── Startup optimization regressions ──
+
+def test_lazy_cv2_and_numpy_not_imported_at_module_load():
+    """Importing mediaflow in a fresh interpreter must not eagerly import cv2 or numpy."""
+    import subprocess
+    code = (
+        "import sys, mediaflow as mf; "
+        "assert 'cv2' not in sys.modules, 'cv2 imported eagerly'; "
+        "assert 'numpy' not in sys.modules, 'numpy imported eagerly'; "
+        "assert mf.cv2 is not None and 'cv2' in sys.modules; "
+        "assert mf.np is not None and 'numpy' in sys.modules"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_lazy_media_players_not_created_at_window_startup(qtbot, monkeypatch):
+    """MediaFlowWindow must create 0 QMediaPlayer instances at startup and hydrate on demand."""
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+    assert len(win.findChildren(mf.QMediaPlayer)) == 0
+    mf.ThemeManager.apply_theme(win, "Dark", "Deep Space")
+    assert len(win.findChildren(mf.QMediaPlayer)) == 0
+    assert win.video_tab.player is not None
+    assert win.audio_tab.audio_player_bar.player is not None
+    assert win.hover_overlay.player is not None
+    assert len(win.findChildren(mf.QMediaPlayer)) == 3
+
+
+def test_deferred_startup_defers_scans_and_smart_folder_tabs(qtbot, tmp_path, monkeypatch):
+    """defer_heavy_load=True defers initial scans and smart folder MediaTab builds until after show."""
+    import json
+    cfg = tmp_path / "config.json"
+    vid_dir = tmp_path / "vids"
+    vid_dir.mkdir()
+    cfg.write_text(json.dumps({
+        "video_folders": [str(vid_dir)],
+        "smart_folders": [{"name": "Favs", "type": "video", "query": "rating:5"}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(mf, "CONFIG_FILE", str(cfg))
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    scans = []
+    monkeypatch.setattr(mf.MediaTab, "_start_scan", lambda self, folders, force_full=False: scans.append((self.media_type, list(folders))))
+
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+    assert "Favs" in win.smart_folder_nav_items
+    assert "Favs" not in win.smart_folder_tabs
+    assert scans == []
+
+    win._run_deferred_startup_tasks()
+    assert "Favs" in win.smart_folder_tabs
+    assert scans == [("video", [str(vid_dir)])]
+
+
+def test_build_supports_onedir_and_onefile_flags(tmp_path, monkeypatch):
+    """build.py supports --onedir (fast startup) and --onefile (default) with cv2/numpy hidden imports."""
+    import build
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(build, "__file__", str(tmp_path / "build.py"))
+    monkeypatch.setattr(build, "preflight_check", lambda cmd: None)
+    monkeypatch.setattr(build, "ensure_smtc_dll", lambda d: None)
+
+    seen_cmds = []
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(build.subprocess, "run", fake_run)
+    monkeypatch.setattr(build.os, "name", "posix")
+
+    build.main(["--onedir"])
+    assert "--onedir" in seen_cmds[-1]
+    assert "--onefile" not in seen_cmds[-1]
+    assert "--hidden-import" in seen_cmds[-1]
+    assert "cv2" in seen_cmds[-1] and "numpy" in seen_cmds[-1]
+
+    build.main([])
+    assert "--onefile" in seen_cmds[-1]
+    assert "--onedir" not in seen_cmds[-1]

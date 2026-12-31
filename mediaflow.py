@@ -24,8 +24,28 @@ import studio_theme
 import smtc_bridge
 from datetime import datetime, timedelta
 from decimal import Decimal
-import numpy as np
-import cv2
+def _get_np():
+    mod = globals().get("np")
+    if mod is None:
+        import numpy as mod
+        globals()["np"] = mod
+    return mod
+
+
+def _get_cv2():
+    mod = globals().get("cv2")
+    if mod is None:
+        import cv2 as mod
+        globals()["cv2"] = mod
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "cv2":
+        return _get_cv2()
+    if name == "np":
+        return _get_np()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # ─── Module-level setup ────────────────────────────────────────────────────────
 __version__ = "2.4.0"
@@ -521,6 +541,8 @@ def calculate_file_hash(filepath: str, head_only: bool = False) -> str | None:
 def calculate_perceptual_hash(filepath: str, media_type: str) -> str | None:
     try:
         if not os.path.exists(filepath): return None
+        cv2 = _get_cv2()
+        np = _get_np()
         img = None
         if media_type == 'image':
             with _CV_LOCK:
@@ -1202,6 +1224,8 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
                 painter.setPen(QColor("#f87171"))
                 painter.drawText(QRect(0, 0, width, height), Qt.AlignmentFlag.AlignCenter, "PDF")
             return img
+        cv2 = _get_cv2()
+        np = _get_np()
         if media_type == 'video':
             frame = None
             def _extract_video_frame():
@@ -2548,9 +2572,13 @@ class ThemeManager:
             if hasattr(tab, 'btn_save_search') and tab.btn_save_search:
                 tab.btn_save_search.setIcon(get_vector_icon('plus', is_dark))
             if hasattr(tab, 'btn_play') and tab.btn_play:
-                tab.btn_play.setIcon(get_vector_icon('pause' if tab.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState else 'play', is_dark))
+                tab_player = getattr(tab, '_player', None)
+                is_playing = tab_player is not None and tab_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                tab.btn_play.setIcon(get_vector_icon('pause' if is_playing else 'play', is_dark))
             if hasattr(tab, 'btn_mute') and tab.btn_mute:
-                tab.btn_mute.setIcon(get_vector_icon('mute' if tab.audio_output.isMuted() else 'unmute', is_dark))
+                tab_audio = getattr(tab, '_audio_output', None)
+                is_muted = tab_audio.isMuted() if tab_audio is not None else getattr(window, 'global_mute', False)
+                tab.btn_mute.setIcon(get_vector_icon('mute' if is_muted else 'unmute', is_dark))
             if hasattr(tab, 'btn_close_preview') and tab.btn_close_preview:
                 tab.btn_close_preview.setIcon(get_vector_icon('close', is_dark))
             if hasattr(tab, 'btn_close_stats') and tab.btn_close_stats:
@@ -2728,6 +2756,7 @@ class MediaInfo:
     def _extract_metadata(self):
         try:
             if self.media_type == 'video':
+                cv2 = _get_cv2()
                 cap = None
                 video_ok = False
                 try:
@@ -2865,6 +2894,8 @@ class MediaInfo:
                         self.height = sz.height()
                 else:
                     # OpenCV fallback for WebP/TIFF/unsupported Qt formats
+                    cv2 = _get_cv2()
+                    np = _get_np()
                     with _CV_LOCK:
                         img = cv2.imdecode(np.fromfile(self.filepath, dtype=np.uint8), cv2.IMREAD_COLOR)
                     if img is None:
@@ -4886,6 +4917,7 @@ class DetailedInfoDialog(QDialog):
                 logger.debug("DetailedInfo fallback size failed for %s: %s", filepath, e)
             ext = os.path.splitext(filepath)[1].lower()
             if ext in VIDEO_EXTENSIONS:
+                cv2 = _get_cv2()
                 cap = None
                 try:
                     with _CV_LOCK:
@@ -4989,39 +5021,76 @@ class HoverPreviewOverlay(QWidget):
         self.container = QFrame(self)
         self.container.setObjectName("hoverPreviewContainer")
         
-        container_layout = QVBoxLayout(self.container)
-        container_layout.setContentsMargins(6, 6, 6, 6)
-        
-        self.video_widget = QVideoWidget(self.container)
-        self.video_widget.setStyleSheet("border-radius: 8px; background: black;")
-        container_layout.addWidget(self.video_widget)
-        
-        self.player = QMediaPlayer(self)
-        self.audio_output = _SystemAudioOutput(self)
-        self.player.setAudioOutput(self.audio_output)
-        self.player.setVideoOutput(self.video_widget)
-        
+        self._container_layout = QVBoxLayout(self.container)
+        self._container_layout.setContentsMargins(6, 6, 6, 6)
+
+        # Lazily initialized on first hover preview so startup avoids spinning up
+        # a multimedia backend before any video is hovered.
+        self._video_widget = None
+        self._player = None
+        self._audio_output = None
+
         self.segment_timer = QTimer(self)
         self.segment_timer.timeout.connect(self._on_segment_timeout)
-        
+
         # Mouse-check timer created ONCE in __init__ (was recreated in show_preview,
         # leaking a QTimer on every call)
         self.mouse_check_timer = QTimer(self)
         self.mouse_check_timer.timeout.connect(self._check_mouse_position)
-        
-        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
-        
+
         self._duration = 0.0
         self.has_started = False
         self.info = None
         self.target_global_rect = QRect()
-        
-        # Install event filters to catch clicks on container and video widget
+
+        # Install event filter on container (video_widget filter added when created)
         self.container.installEventFilter(self)
-        self.video_widget.installEventFilter(self)
-        
+
         self.update_theme()
         self.hide()
+
+    def _ensure_player(self):
+        if self._player is not None:
+            return
+        if self._video_widget is None:
+            self._video_widget = QVideoWidget(self.container)
+            self._video_widget.setStyleSheet("border-radius: 8px; background: black;")
+            self._container_layout.addWidget(self._video_widget)
+            self._video_widget.installEventFilter(self)
+        self._player = QMediaPlayer(self)
+        self._audio_output = _SystemAudioOutput(self)
+        if getattr(self.parent_window, 'global_mute', False):
+            _sync_global_mute(self._audio_output, self.parent_window)
+        self._player.setAudioOutput(self._audio_output)
+        self._player.setVideoOutput(self._video_widget)
+        self._player.mediaStatusChanged.connect(self._on_media_status_changed)
+
+    @property
+    def player(self):
+        self._ensure_player()
+        return self._player
+
+    @player.setter
+    def player(self, value):
+        self._player = value
+
+    @property
+    def audio_output(self):
+        self._ensure_player()
+        return self._audio_output
+
+    @audio_output.setter
+    def audio_output(self, value):
+        self._audio_output = value
+
+    @property
+    def video_widget(self):
+        self._ensure_player()
+        return self._video_widget
+
+    @video_widget.setter
+    def video_widget(self, value):
+        self._video_widget = value
 
     def update_theme(self):
         self.container.setStyleSheet(
@@ -5086,7 +5155,7 @@ class HoverPreviewOverlay(QWidget):
         # Pause background player if playing
         sw = getattr(self.parent_window, 'stacked_widget', None)
         active_tab = sw.currentWidget() if sw else None
-        player = getattr(active_tab, 'player', None)
+        player = getattr(active_tab, '_player', None)
         if player is not None:
             try:
                 if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -5120,18 +5189,20 @@ class HoverPreviewOverlay(QWidget):
         self.segment_timer.stop()
         if hasattr(self, 'mouse_check_timer'):
             self.mouse_check_timer.stop()
-        self.player.stop()
-        self.player.setSource(QUrl())
+        if self._player is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())
         self.has_started = False
         self.info = None
         self.hide()
 
     def closeEvent(self, event):
         self.hide_preview()
-        try:
-            self.player.setVideoOutput(None)
-        except Exception:
-            pass
+        if self._player is not None:
+            try:
+                self._player.setVideoOutput(None)
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def keyPressEvent(self, event):
@@ -5341,6 +5412,8 @@ def load_image_pixmap(filepath: str) -> QPixmap:
 
     # Fallback to OpenCV if QImageReader fails (e.g., unusual formats or extensions)
     try:
+        cv2 = _get_cv2()
+        np = _get_np()
         with _CV_LOCK:
             img = cv2.imdecode(np.fromfile(filepath, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is not None:
@@ -6140,19 +6213,50 @@ class AudioPlayerBar(QFrame):
         main_win = self.media_tab.window()
         self.is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
 
-        self.player = QMediaPlayer(self)
-        self.audio_output = _SystemAudioOutput(self)
-        self.player.setAudioOutput(self.audio_output)
-        self.player.positionChanged.connect(self._position_changed)
-        self.player.durationChanged.connect(self._on_duration_changed)
-        self.player.playbackStateChanged.connect(lambda state: self._update_play_button_text())
-        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
-
-        # Expose this dock player to Windows media keys / the SMTC overlay.
-        smtc_bridge.get_smtc_bridge().register_player(self.player, self, "music")
+        # Lazily create QMediaPlayer / _SystemAudioOutput on first playback or
+        # property access so startup doesn't initialize an audio backend early.
+        self._player = None
+        self._audio_output = None
 
         self._build_ui()
         self.update_theme(self.is_dark)
+
+    def _ensure_player(self):
+        if self._player is not None:
+            return
+        self._player = QMediaPlayer(self)
+        self._audio_output = _SystemAudioOutput(self)
+        vol = self.vol_slider.value() / 100.0 if hasattr(self, 'vol_slider') else 1.0
+        self._audio_output.setVolume(vol)
+        main_win = self.media_tab.window() if getattr(self, 'media_tab', None) is not None else self.window()
+        if main_win is not None and getattr(main_win, 'global_mute', False):
+            _sync_global_mute(self._audio_output, main_win)
+        self._player.setAudioOutput(self._audio_output)
+        self._player.positionChanged.connect(self._position_changed)
+        self._player.durationChanged.connect(self._on_duration_changed)
+        self._player.playbackStateChanged.connect(lambda state: self._update_play_button_text())
+        self._player.mediaStatusChanged.connect(self._on_media_status_changed)
+
+        # Expose this dock player to Windows media keys / the SMTC overlay.
+        smtc_bridge.get_smtc_bridge().register_player(self._player, self, "music")
+
+    @property
+    def player(self):
+        self._ensure_player()
+        return self._player
+
+    @player.setter
+    def player(self, value):
+        self._player = value
+
+    @property
+    def audio_output(self):
+        self._ensure_player()
+        return self._audio_output
+
+    @audio_output.setter
+    def audio_output(self, value):
+        self._audio_output = value
 
     def _build_ui(self):
         bar_layout = QHBoxLayout(self)
@@ -6500,7 +6604,7 @@ class AudioPlayerBar(QFrame):
         self.toggle_mute()
 
     def _update_play_button_text(self):
-        playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        playing = self._player is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark, self.palette().highlightedText().color().name()))
 
     def _position_changed(self, position):
@@ -6557,9 +6661,9 @@ class AudioPlayerBar(QFrame):
             main_win._native_players.append(player_win)
 
     def stop(self):
-        if hasattr(self, 'player'):
-            self.player.stop()
-            self.player.setSource(QUrl())
+        if getattr(self, '_player', None) is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())
         self.current_row = -1
         self.current_filepath = ""
         self.title_lbl.setText("No track playing")
@@ -6576,7 +6680,8 @@ class AudioPlayerBar(QFrame):
         self.btn_prev.setIcon(get_vector_icon('prev', is_dark))
         self.btn_next.setIcon(get_vector_icon('next', is_dark))
         self.btn_popout.setIcon(get_vector_icon('popout', is_dark))
-        self.btn_mute.setIcon(get_vector_icon('mute' if self.audio_output.isMuted() else 'unmute', is_dark))
+        is_muted = self._audio_output.isMuted() if self._audio_output is not None else False
+        self.btn_mute.setIcon(get_vector_icon('mute' if is_muted else 'unmute', is_dark))
         self._update_play_button_text()
         self._update_button_visuals()
 
@@ -13126,7 +13231,8 @@ class MediaTab(QWidget):
                 QMessageBox.warning(self, "Playback Error", f"Cannot open file:\n{e}")
                 return
         if info.media_type == 'audio' and self.audio_player_bar is not None:
-            self.audio_player_bar.player.pause()
+            if getattr(self.audio_player_bar, '_player', None) is not None:
+                self.audio_player_bar._player.pause()
 
     def _play_four_videos(self, filepaths):
         # Inform the user if more than 4 were passed (only first 4 will play).
@@ -14900,13 +15006,16 @@ class MediaTab(QWidget):
         self.preview_image = QLabel()
         self.preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_image.setObjectName("inspectorMediaStage")
-        self.video_widget = QVideoWidget()
-        self.video_widget.setObjectName("inspectorMediaStage")
+        self._video_widget = None
+        self._player = None
+        self._audio_output = None
+        self._video_placeholder = QWidget()
+        self._video_placeholder.setObjectName("inspectorMediaStage")
         self.no_preview_label = QLabel("Select a file to inspect")
         self.no_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.no_preview_label.setObjectName("inspectorPlaceholder")
         self.preview_stack.addWidget(self.preview_image)
-        self.preview_stack.addWidget(self.video_widget)
+        self.preview_stack.addWidget(self._video_placeholder)
         self.preview_stack.addWidget(self.no_preview_label)
         self.preview_stack.setCurrentIndex(2)
         content_layout.addWidget(self.preview_stack)
@@ -14941,13 +15050,6 @@ class MediaTab(QWidget):
         controls_layout.addLayout(btn_layout)
         content_layout.addWidget(self.preview_controls)
 
-        self.player = QMediaPlayer(self)
-        self.audio_output = _SystemAudioOutput(self)
-        self.player.setAudioOutput(self.audio_output)
-        self.player.setVideoOutput(self.video_widget)
-        self.player.positionChanged.connect(self._on_player_position_changed)
-        self.player.durationChanged.connect(self._on_player_duration_changed)
-        self.player.playbackStateChanged.connect(self._on_player_state_changed)
         self.seek_slider.valueChanged.connect(self._on_slider_moved)
 
         # Inspector Metadata Grid
@@ -15097,11 +15199,68 @@ class MediaTab(QWidget):
         if row >= 0:
             self._play_video(row)
 
+    def _ensure_preview_player(self):
+        if getattr(self, '_player', None) is not None:
+            return
+        if getattr(self, '_video_widget', None) is None:
+            self._video_widget = QVideoWidget()
+            self._video_widget.setObjectName("inspectorMediaStage")
+            placeholder = getattr(self, '_video_placeholder', None)
+            if placeholder is not None and self.preview_stack.indexOf(placeholder) >= 0:
+                idx = self.preview_stack.indexOf(placeholder)
+                was_current = (self.preview_stack.currentIndex() == idx)
+                self.preview_stack.removeWidget(placeholder)
+                placeholder.deleteLater()
+                self._video_placeholder = None
+                self.preview_stack.insertWidget(idx, self._video_widget)
+                if was_current:
+                    self.preview_stack.setCurrentIndex(idx)
+            else:
+                self.preview_stack.insertWidget(1, self._video_widget)
+        self._player = QMediaPlayer(self)
+        self._audio_output = _SystemAudioOutput(self)
+        self._player.setAudioOutput(self._audio_output)
+        self._player.setVideoOutput(self._video_widget)
+        self._player.positionChanged.connect(self._on_player_position_changed)
+        self._player.durationChanged.connect(self._on_player_duration_changed)
+        self._player.playbackStateChanged.connect(self._on_player_state_changed)
+        main_win = self.window()
+        if main_win is not None and getattr(main_win, 'global_mute', False):
+            self._audio_output.setMuted(True)
+
+    @property
+    def player(self):
+        self._ensure_preview_player()
+        return self._player
+
+    @player.setter
+    def player(self, value):
+        self._player = value
+
+    @property
+    def audio_output(self):
+        self._ensure_preview_player()
+        return self._audio_output
+
+    @audio_output.setter
+    def audio_output(self, value):
+        self._audio_output = value
+
+    @property
+    def video_widget(self):
+        self._ensure_preview_player()
+        return self._video_widget
+
+    @video_widget.setter
+    def video_widget(self, value):
+        self._video_widget = value
+
     def _stop_and_clear_media_player(self):
-        if hasattr(self, 'player') and self.player:
-            if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                self.player.stop()
-            self.player.setSource(QUrl())
+        player = getattr(self, '_player', None)
+        if player is not None:
+            if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                player.stop()
+            player.setSource(QUrl())
         if hasattr(self, 'preview_image') and self.preview_image:
             self.preview_image.clear()
 
@@ -15127,7 +15286,8 @@ class MediaTab(QWidget):
         if target_set:
             tabs.extend(tab for tab in main_win.findChildren(MediaTab) if tab is not self)
         for tab in tabs:
-            preview = tab.player.source().toLocalFile() if getattr(tab, 'player', None) else ""
+            tab_player = getattr(tab, '_player', None)
+            preview = tab_player.source().toLocalFile() if tab_player is not None else ""
             if targeted(preview):
                 tab._stop_and_clear_media_player()
             bar = tab.audio_player_bar
@@ -15273,6 +15433,7 @@ class MediaTab(QWidget):
             else: self.preview_image.setText("Failed to load image")
         elif info.media_type == 'video':
             self.preview_image.clear()
+            self._ensure_preview_player()
             self.preview_stack.setCurrentIndex(1)
             self.preview_controls.setVisible(True)
             self.player.setSource(QUrl.fromLocalFile(filepath))
@@ -15655,7 +15816,7 @@ class SettingsResizeHandle(QWidget):
 
 
 class MediaFlowWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, defer_heavy_load: bool = False):
         super().__init__()
         self.setWindowTitle("MediaFlow")
         self.setMinimumSize(1200, 700)
@@ -15684,6 +15845,10 @@ class MediaFlowWindow(QMainWindow):
         self.hover_overlay = HoverPreviewOverlay(self)
         self._setup_shortcuts()
         self._active_toasts = []
+        self._defer_heavy_load = bool(defer_heavy_load)
+        self._pending_initial_scans = []
+        self._pending_smart_folder_configs = []
+        self._deferred_startup_done = False
         self._load_state()
         # Seed the "Default" preset from naming config on first run
         self._seed_default_preset()
@@ -16585,10 +16750,11 @@ class MediaFlowWindow(QMainWindow):
 
     def _switch_page(self, index: int):
         curr_tab = self.stacked_widget.currentWidget()
-        if curr_tab and hasattr(curr_tab, 'player') and curr_tab.player is not None:
+        curr_player = getattr(curr_tab, '_player', None) if curr_tab else None
+        if curr_player is not None:
             try:
-                if curr_tab.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                    curr_tab.player.pause()
+                if curr_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    curr_player.pause()
             except (RuntimeError, AttributeError):
                 pass
 
@@ -16687,12 +16853,15 @@ class MediaFlowWindow(QMainWindow):
             self._switch_page(0)
 
     def switch_to_smart_folder(self, name: str):
+        if name not in self.smart_folder_tabs:
+            self._hydrate_smart_folder_tab(name)
         if name not in self.smart_folder_tabs: return
         curr_tab = self.stacked_widget.currentWidget()
-        if curr_tab and hasattr(curr_tab, 'player') and curr_tab.player is not None:
+        curr_player = getattr(curr_tab, '_player', None) if curr_tab else None
+        if curr_player is not None:
             try:
-                if curr_tab.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                    curr_tab.player.pause()
+                if curr_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    curr_player.pause()
             except (RuntimeError, AttributeError):
                 pass
 
@@ -17663,17 +17832,19 @@ class MediaFlowWindow(QMainWindow):
                     tab.load_state_dict(raw)
         run_section('tab state', _tabs)
 
-        # ── Kick off initial scans ──
-        try:
-            if video_folders: self.video_tab._start_scan(video_folders)
-            if image_folders: self.image_tab._start_scan(image_folders)
-            if audio_folders: self.audio_tab._start_scan(audio_folders)
-            if pdf_folders: self.pdf_tab._start_scan(pdf_folders)
-        except Exception as e:
-            logger.exception("Failed to start initial scans: %s", e)
-            self._load_failed = True
+        # ── Kick off initial scans (deferred until after first paint when requested) ──
+        pending_scans = [
+            (self.video_tab, video_folders),
+            (self.image_tab, image_folders),
+            (self.audio_tab, audio_folders),
+            (self.pdf_tab, pdf_folders),
+        ]
+        pending_scans = [(tab, folders) for tab, folders in pending_scans if folders]
 
         # ── Smart folders ──
+        defer_heavy = bool(getattr(self, '_defer_heavy_load', False))
+        self._pending_smart_folder_configs = []
+
         def _smart():
             smart_folders = state.get('smart_folders', [])
             if not isinstance(smart_folders, list): return
@@ -17698,18 +17869,19 @@ class MediaFlowWindow(QMainWindow):
                 if any(isinstance(f, dict) and f['name'].lower() == name.lower() for f in self.smart_folders_config): continue
                 config = {'name': name, 'type': media_type, 'query': query}
                 self.smart_folders_config.append(config)
-                smart_tab = MediaTab(media_type, smart_query=query, is_smart_folder=True)
-                self.stacked_widget.addWidget(smart_tab)
-                self.smart_folder_tabs[name] = smart_tab
                 nav_item = SmartFolderNavItem(name, parent=self)
                 nav_item.clicked.connect(self.switch_to_smart_folder)
                 nav_item.delete_clicked.connect(self.delete_smart_folder)
                 idx = self.smart_container_layout.count() - 1
                 self.smart_container_layout.insertWidget(idx, nav_item)
                 self.smart_folder_nav_items[name] = nav_item
+                if defer_heavy:
+                    self._pending_smart_folder_configs.append(config)
+                else:
+                    self._hydrate_smart_folder_tab(name, config)
         run_section('smart folders', _smart)
 
-        # Apply persisted thumbnail size to every tab (built with the default)
+        # Apply persisted thumbnail size to built tabs immediately
         def _apply_thumbs():
             tabs_ = [self.video_tab, self.image_tab, self.audio_tab, self.pdf_tab]
             for st_ in getattr(self, 'smart_folder_tabs', {}).values():
@@ -17718,6 +17890,56 @@ class MediaFlowWindow(QMainWindow):
                 if int(getattr(t_, 'thumb_size', 130)) != int(getattr(self, 'thumb_size', 130)):
                     t_.apply_thumbnail_size(int(self.thumb_size))
         run_section('thumbnail size', _apply_thumbs, destructive=False)
+
+        if defer_heavy:
+            self._pending_initial_scans = pending_scans
+            self._deferred_startup_done = False
+            _safe_single_shot(0, self, self._run_deferred_startup_tasks)
+        else:
+            self._deferred_startup_done = True
+            try:
+                for tab, folders in pending_scans:
+                    tab._start_scan(folders)
+            except Exception as e:
+                logger.exception("Failed to start initial scans: %s", e)
+                self._load_failed = True
+
+    def _hydrate_smart_folder_tab(self, name: str, config: dict | None = None):
+        if name in self.smart_folder_tabs:
+            return self.smart_folder_tabs[name]
+        if config is None:
+            for c in getattr(self, 'smart_folders_config', []):
+                if isinstance(c, dict) and c.get('name') == name:
+                    config = c
+                    break
+        if config is None:
+            return None
+        smart_tab = MediaTab(config['type'], smart_query=config['query'], is_smart_folder=True)
+        self.stacked_widget.addWidget(smart_tab)
+        self.smart_folder_tabs[name] = smart_tab
+        target_ts = int(getattr(self, 'thumb_size', 130))
+        if int(getattr(smart_tab, 'thumb_size', 130)) != target_ts:
+            smart_tab.apply_thumbnail_size(target_ts)
+        return smart_tab
+
+    def _run_deferred_startup_tasks(self):
+        if getattr(self, '_deferred_startup_done', False):
+            return
+        self._deferred_startup_done = True
+        pending_sf = list(getattr(self, '_pending_smart_folder_configs', []))
+        self._pending_smart_folder_configs = []
+        for cfg in pending_sf:
+            try:
+                self._hydrate_smart_folder_tab(cfg['name'], cfg)
+            except Exception as e:
+                logger.exception("Failed to hydrate smart folder '%s': %s", cfg.get('name'), e)
+        pending_scans = list(getattr(self, '_pending_initial_scans', []))
+        self._pending_initial_scans = []
+        for tab, folders in pending_scans:
+            try:
+                tab._start_scan(folders)
+            except Exception as e:
+                logger.exception("Failed to start deferred initial scan: %s", e)
 
     def resizeEvent(self, event):
         if not self.isMaximized() and not self.isFullScreen():
@@ -17732,6 +17954,9 @@ class MediaFlowWindow(QMainWindow):
         super().moveEvent(event)
 
     def closeEvent(self, event):
+        # Prevent deferred startup scans from firing during teardown
+        self._deferred_startup_done = True
+        self._pending_initial_scans = []
         # Stop any pending debounced save so it can't fire during teardown
         if hasattr(self, '_save_state_timer'):
             self._save_state_timer.stop()
@@ -18337,7 +18562,7 @@ def main():
     # construction; attached to the main window's HWND once it is shown.
     smtc = smtc_bridge.init_smtc_bridge(app)
 
-    window = MediaFlowWindow()
+    window = MediaFlowWindow(defer_heavy_load=True)
 
     def _second_instance_connected():
         conn = _instance_server.nextPendingConnection()
