@@ -4888,8 +4888,9 @@ class DetailedInfoDialog(QDialog):
                 if v['fps'] > 0: v_layout.addRow(self._make_label("Frame Rate:", sub_text_color), self._make_value(f"{v['fps']} fps", text_color))
                 if v['bitrate_kbps'] > 0: v_layout.addRow(self._make_label("Bitrate:", sub_text_color), self._make_value(f"{v['bitrate_kbps']} kbps", text_color))
                 if v['pix_fmt']: v_layout.addRow(self._make_label("Pixel Format:", sub_text_color), self._make_value(v['pix_fmt'], text_color))
-                hdr_color = "#34d399" if meta['hdr_type'] == 'SDR' else "#f59e0b"
-                if meta['hdr_type'] == 'Dolby Vision': hdr_color = "#ec4899"
+                _dtok = _theme_tokens(self)
+                hdr_color = _dtok["success"] if meta['hdr_type'] == 'SDR' else _dtok["warning"]
+                if meta['hdr_type'] == 'Dolby Vision': hdr_color = _dtok["accent"]
                 hdr_lbl = QLabel(meta['hdr_type'])
                 hdr_lbl.setStyleSheet(f"font-weight: bold; color: {hdr_color};")
                 v_layout.addRow(self._make_label("HDR Standard:", sub_text_color), hdr_lbl)
@@ -8656,8 +8657,9 @@ class _BarChartWidget(QWidget):
 
     def paintEvent(self, event):
         is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark'
-        fg = "#e5e7eb" if is_dark else "#1f2937"
-        sub_fg = "#9ca3af" if is_dark else "#64748b"
+        tokens = _theme_tokens(self)
+        fg = tokens["text"]
+        sub_fg = tokens["muted"]
         track = QColor(255, 255, 255, 22) if is_dark else QColor(15, 23, 42, 14)
         p = QPainter(self)
         try:
@@ -8743,7 +8745,7 @@ class LibraryDashboardDialog(QDialog):
         total_files = sum(s[1] for s in stats)
         if total_files == 0:
             empty = QLabel("No media loaded yet — add a folder and scan first, then reopen the dashboard.")
-            empty.setStyleSheet(f"color: {'#9ca3af' if is_dark else '#64748b'};")
+            empty.setStyleSheet(f"color: {_theme_tokens(self)['muted']};")
             self._content_lay.addWidget(empty)
         self._build_cards(stats, is_dark)
         self._build_charts(stats, is_dark)
@@ -9128,10 +9130,10 @@ class PreviewChangesDialog(QDialog):
     """
 
     STATUS_META = {
-        'ready': ("Ready", "#34d399"),
-        'conflict': ("Conflict", "#f87171"),
-        'unchanged': ("Unchanged", "#7c7c9a"),
-        'incomplete': ("Incomplete", "#fbbf24"),
+        'ready': ("Ready", "success"),
+        'conflict': ("Conflict", "danger"),
+        'unchanged': ("Unchanged", "muted"),
+        'incomplete': ("Incomplete", "warning"),
     }
     FILTERS = ("All rows", "Ready only", "Conflicts only", "Unchanged only", "Incomplete only")
 
@@ -9209,11 +9211,13 @@ class PreviewChangesDialog(QDialog):
             f"{counts.get('ready', 0)} ready to rename  ·  {counts.get('conflict', 0)} conflict(s) with files on disk  ·  "
             f"{counts.get('unchanged', 0)} unchanged  ·  {counts.get('incomplete', 0)} incomplete (missing Name/Rating/Date)"
         )
+        tokens = _theme_tokens(self)
         self.table.setRowCount(0)
         for r in rows:
             row_idx = self.table.rowCount()
             self.table.insertRow(row_idx)
-            label, color = self.STATUS_META.get(r['status'], (r['status'], "#888888"))
+            label, color_key = self.STATUS_META.get(r['status'], (r['status'], "muted"))
+            color = tokens.get(color_key, tokens["muted"])
             s_item = QTableWidgetItem(label)
             s_item.setForeground(QColor(color))
             c_item = QTableWidgetItem(r['current'])
@@ -12068,7 +12072,7 @@ class MediaTab(QWidget):
         size_item.setFlags(size_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         size_item.setFont(mono_meta_font)
-        size_item.setForeground(QColor("#9ca3af") if is_dark else QColor("#64748b"))
+        size_item.setForeground(QColor(_theme_tokens(self)["muted"]))
         self.table.setItem(row, self.COL_SIZE, size_item)
         
         if info.is_valid and info.width > 0 and info.height > 0:
@@ -12082,7 +12086,7 @@ class MediaTab(QWidget):
         res_item.setFlags(res_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         res_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         res_item.setFont(mono_meta_font)
-        res_item.setForeground(QColor("#9ca3af") if is_dark else QColor("#64748b"))
+        res_item.setForeground(QColor(_theme_tokens(self)["muted"]))
         self.table.setItem(row, self.COL_RESOLUTION, res_item)
         
         if info.is_valid:
@@ -12095,7 +12099,7 @@ class MediaTab(QWidget):
         dur_item.setFlags(dur_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         dur_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         dur_item.setFont(mono_meta_font)
-        dur_item.setForeground(QColor("#9ca3af") if is_dark else QColor("#64748b"))
+        dur_item.setForeground(QColor(_theme_tokens(self)["muted"]))
         self.table.setItem(row, self.COL_DURATION, dur_item)
 
         for col, attr in ((self.COL_DATE_MOD, 'mtime'), (self.COL_DATE_CREATED, 'ctime')):
@@ -12104,7 +12108,7 @@ class MediaTab(QWidget):
             dt_item.setFlags(dt_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             dt_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             dt_item.setFont(mono_meta_font)
-            dt_item.setForeground(QColor("#9ca3af") if is_dark else QColor("#64748b"))
+            dt_item.setForeground(QColor(_theme_tokens(self)["muted"]))
             self.table.setItem(row, col, dt_item)
         parsed_artist, parsed_rating = parse_naming_format(info.filename, getattr(info, 'media_type', None))
         # A user-edited artist/rating wins over the filename parse. Otherwise a
@@ -12116,7 +12120,7 @@ class MediaTab(QWidget):
         artist_value = edited_artist or parsed_artist or ""
         rating_value = edited_rating or parsed_rating or "—"
         is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark'
-        text_color = QColor("#e0e0e0") if is_dark else QColor("#0f172a")
+        text_color = QColor(_theme_tokens(self)["text"])
         
         if info.is_valid:
             artist_item = NumericTableWidgetItem(artist_value)
@@ -15634,11 +15638,11 @@ class MediaTab(QWidget):
             for col in (self.COL_ARTIST, self.COL_TAGS):
                 item = self.table.item(row, col)
                 if item:
-                    item.setForeground(QColor("#f3f4f6") if is_dark else QColor("#0f172a"))
+                    item.setForeground(QColor(_theme_tokens(self)["text"]))
                     item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             rating_item = self.table.item(row, self.COL_RATING)
             if rating_item:
-                rating_item.setForeground(QColor("#f3f4f6") if is_dark else QColor("#0f172a"))
+                rating_item.setForeground(QColor(_theme_tokens(self)["text"]))
                 rating_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             preview_item = self.table.item(row, self.COL_PREVIEW)
             if preview_item:
@@ -16702,6 +16706,7 @@ class MediaFlowWindow(QMainWindow):
             self._debounced_save_state()
 
     SHORTCUTS_HELP = [
+        ("Ctrl+K", "Open Command Palette (jump to tab, action, or file)"),
         ("Ctrl+O", "Add source folder"),
         ("Ctrl+R / F5", "Reload files"),
         ("Ctrl+F", "Focus search filter"),
@@ -16722,29 +16727,46 @@ class MediaFlowWindow(QMainWindow):
         ("Ctrl+Alt+P", "Folder Profiles & Auto-watch"),
         ("Enter", "Open / play focused row"),
         ("Up / Down", "Move row selection"),
+        ("Video: < / > / Backspace", "Adjust / reset playback speed (0.5x–2x)"),
+        ("Video: , / . / S", "Step frame backward / forward / save snapshot"),
+        ("Image: Left / Right / F", "Browse previous / next image / fullscreen"),
         ("F1", "This cheat sheet"),
     ]
 
     def _show_shortcut_cheatsheet(self):
-        """D1: F1 keyboard shortcut reference."""
-        is_dark = getattr(self, 'current_theme', 'dark') == 'dark'
-        fg = self.palette().text().color().name()
-        key_fg = self.palette().link().color().name()
+        """D1: F1 keyboard shortcut reference with styled keycaps."""
+        tokens = _theme_tokens(self)
+        fg = tokens["text"]
+        key_fg = tokens["accent"]
+        key_bg = tokens["raised"]
+        key_bd = tokens["line"]
         rows_html = "".join(
-            f"<tr><td style='padding:4px 18px 4px 0;color:{key_fg};white-space:nowrap;'>"
-            f"<b>{k}</b></td><td style='padding:4px 0;color:{fg};'>{d}</td></tr>"
+            f"<tr><td style='padding:5px 16px 5px 0;white-space:nowrap;'>"
+            f"<span style='background:{key_bg};border:1px solid {key_bd};border-radius:4px;"
+            f"padding:2px 7px;color:{key_fg};font-weight:600;font-size:11px;'>{k}</span>"
+            f"</td><td style='padding:5px 0;color:{fg};font-size:12px;'>{d}</td></tr>"
             for k, d in self.SHORTCUTS_HELP)
         dlg = QDialog(self)
         dlg.setWindowTitle("MediaFlow — Keyboard Shortcuts")
-        dlg.setMinimumWidth(430)
+        dlg.setMinimumSize(500, 480)
         lay = QVBoxLayout(dlg)
-        lbl = QLabel(f"<table>{rows_html}</table>")
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+        title = QLabel("Keyboard Shortcuts")
+        title.setObjectName("panelTitle")
+        lay.addWidget(title)
+        scroll = QScrollArea(dlg)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        lbl = QLabel(f"<table cellspacing='0'>{rows_html}</table>")
         lbl.setTextFormat(Qt.TextFormat.RichText)
-        lay.addWidget(lbl)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        scroll.setWidget(lbl)
+        lay.addWidget(scroll, 1)
         btn = QPushButton("Close")
         btn.setObjectName("btnSelectFolder")
         btn.clicked.connect(dlg.accept)
-        h = QHBoxLayout(); h.addStretch(); h.addWidget(btn); h.addStretch()
+        h = QHBoxLayout(); h.addStretch(); h.addWidget(btn)
         lay.addLayout(h)
         dlg.exec()
 

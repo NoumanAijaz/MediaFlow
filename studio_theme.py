@@ -62,7 +62,7 @@ QLabel:disabled, QCheckBox:disabled, QRadioButton:disabled { color: $disabled; }
 QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
 QSplitter::handle { background: $line; }
 QSplitter::handle:hover { background: $accent; }
-QToolTip { background: $raised; color: $text; border: 1px solid $line; padding: 6px 9px; font-size: 12px; }
+QToolTip { background: $raised; color: $text; border: 1px solid $line; border-radius: 5px; padding: 6px 9px; font-size: 12px; }
 
 #sidebar { background: $sidebar; border-right: 1px solid $line; }
 #headerBar { background: $canvas; border-bottom: 1px solid $line; }
@@ -89,7 +89,7 @@ QToolTip { background: $raised; color: $text; border: 1px solid $line; padding: 
 #navButton, #sidebarToolButton { background: transparent; border: 1px solid transparent;
     border-radius: 4px; color: $muted; text-align: left; padding: 7px 10px; font-size: 13px; }
 #navButton:hover, #sidebarToolButton:hover { background: $hover; color: $text; }
-#navButton[active="true"] { background: $selected; color: $accent; font-weight: 600; }
+#navButton[active="true"] { background: $selected; color: $accent; font-weight: 600; border-left: 3px solid $accent; padding-left: 7px; }
 #navButton:focus, #sidebarToolButton:focus { border-color: $accent; }
 
 QPushButton, QToolButton { color: $text; background: $raised; border: 1px solid $line;
@@ -124,7 +124,7 @@ QPushButton[class="filter-chip"] { background: $selected; color: $accent; paddin
 #vDivider { background: $line; border: none; max-width: 1px; margin: 4px 3px; }
 #statusBar { background: $surface; border-top: 1px solid $line; }
 #statusLabelReady { color: $muted; } #statusLabelWarning { color: $warning; } #statusLabelError { color: $danger; }
-#previewPanel, #statsSidePanel, #settingsPanel { background: $surface; border: 1px solid $line; border-radius: 5px; }
+#previewPanel, #statsSidePanel, #settingsPanel { background: $surface; border: 1px solid $line; border-radius: 6px; }
 #sidePanelStack { background: transparent; border: none; }
 #thumbnailLabel { background: $raised; border: 1px solid $subtle; border-radius: 3px; }
 #emptyTitle { color: $text; font-size: 24px; font-weight: 600; }
@@ -148,7 +148,7 @@ QGroupBox { color: $text; font-size: 13px; font-weight: 600; background: $surfac
     border: 1px solid $line; border-radius: 5px; margin-top: 12px; padding: 15px 8px 8px 8px; }
 QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px;
     padding: 0px 5px; background: $surface; color: $text; }
-QMenu { color: $text; background: $surface; border: 1px solid $line; padding: 4px; }
+QMenu { color: $text; background: $surface; border: 1px solid $line; border-radius: 6px; padding: 4px; }
 QMenu::item { padding: 6px 22px 6px 10px; border-radius: 3px; }
 QMenu::item:selected { background: $selected; color: $accent; }
 QMenu::item:disabled { color: $disabled; }
@@ -196,4 +196,16 @@ QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
 }
 #inspectorMediaStage { background: $raised; border: 1px solid $subtle; border-radius: 6px; }
 #inspectorTargetLabel { color: $muted; font-size: 10px; font-weight: 600; text-transform: uppercase; }
+#headerCmdBtn { background: $surface; color: $muted; border: 1px solid $line; border-radius: 5px; padding: 5px 12px; font-size: 12px; text-align: left; }
+#headerCmdBtn:hover { background: $raised; color: $text; border-color: $accent; }
+#commandPalette { background: $surface; border: 1px solid $line; border-radius: 8px; }
+#commandPaletteInput { background: $raised; color: $text; border: 1px solid $line; border-radius: 6px; padding: 9px 12px; font-size: 14px; }
+#commandPaletteInput:focus { border-color: $accent; }
+#commandPaletteList { background: transparent; border: none; outline: none; font-size: 13px; }
+#commandPaletteList::item { padding: 8px 10px; border-radius: 5px; margin: 1px 0px; }
+#commandPaletteList::item:selected { background: $selected; color: $accent; font-weight: 600; }
+#viewerHudBar { background: $surface; border-top: 1px solid $line; }
+#viewerHudMeta { color: $muted; font-size: 12px; font-weight: 500; }
+#speedPillBtn { background: $raised; color: $accent; border: 1px solid $line; border-radius: 4px; padding: 0px 8px; font-size: 11px; font-weight: 600; }
+#speedPillBtn:hover { border-color: $accent; background: $selected; }
 """)
