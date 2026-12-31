@@ -16195,6 +16195,293 @@ class SettingsResizeHandle(QWidget):
             super().mouseReleaseEvent(event)
 
 
+class CommandPaletteDialog(QDialog):
+    """Global Ctrl+K Command Palette with fuzzy search across actions, tabs, smart folders, and loaded files."""
+
+    _ROLE_CALLBACK = Qt.ItemDataRole.UserRole + 10
+    _ROLE_CATEGORY = Qt.ItemDataRole.UserRole + 11
+
+    def __init__(self, main_window: "MediaFlowWindow"):
+        super().__init__(main_window)
+        self._main_window = main_window
+        self.setObjectName("commandPalette")
+        self.setWindowTitle("Command Palette")
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setMinimumWidth(560)
+        self.setMaximumWidth(680)
+        self.resize(600, 440)
+
+        tokens = _theme_tokens(main_window)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 10)
+        layout.setSpacing(8)
+
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("commandPaletteInput")
+        self.search_input.setPlaceholderText("Type a command, tab, smart folder, or filename…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.installEventFilter(self)
+        layout.addWidget(self.search_input)
+
+        self.results_list = QListWidget()
+        self.results_list.setObjectName("commandPaletteList")
+        self.results_list.setUniformItemSizes(True)
+        self.results_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.results_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        layout.addWidget(self.results_list, 1)
+
+        self.hint_label = QLabel("↑↓ Navigate  ·  Enter Run  ·  Esc Close")
+        self.hint_label.setStyleSheet(f"color: {tokens['muted']}; font-size: 11px; padding: 2px 4px;")
+        layout.addWidget(self.hint_label)
+
+        self._entries = self._collect_entries()
+        self._pending_callback = None
+
+        self.search_input.textChanged.connect(self._refresh_results)
+        self.results_list.itemActivated.connect(self._activate_item)
+        self.results_list.itemDoubleClicked.connect(self._activate_item)
+
+        self._refresh_results("")
+        self._position_on_parent()
+        self.search_input.setFocus()
+
+    def _position_on_parent(self):
+        parent = self._main_window
+        if parent is not None:
+            geo = parent.frameGeometry()
+            x = geo.x() + max(20, (geo.width() - self.width()) // 2)
+            y = geo.y() + max(48, int(geo.height() * 0.14))
+            self.move(x, y)
+
+    @staticmethod
+    def _score_match(query: str, title: str, subtitle: str = "", keywords: str = "") -> int | None:
+        q = query.strip().lower()
+        if not q:
+            return 50
+        hay = f"{title} {subtitle} {keywords}".lower()
+        title_l = title.lower()
+        if title_l.startswith(q):
+            return 100
+        if q in title_l:
+            return 85
+        if q in hay:
+            return 70
+        # Subsequence fuzzy match on title + subtitle
+        target = f"{title_l} {subtitle.lower()}"
+        pos = 0
+        for ch in q:
+            idx = target.find(ch, pos)
+            if idx == -1:
+                return None
+            pos = idx + 1
+        return max(35, 60 - (pos - len(q)) // 3)
+
+    def _jump_to_file(self, tab_index: int, tab, file_path: str):
+        w = self._main_window
+        w._switch_page(tab_index)
+        if getattr(tab, 'search_input', None) is not None and tab.search_input.text().strip():
+            tab.search_input.clear()
+        table = getattr(tab, 'table', None)
+        if table is None:
+            return
+        target_row = -1
+        for r in range(table.rowCount()):
+            for col in (0, 1):
+                it = table.item(r, col)
+                if it is None:
+                    continue
+                if it.data(Qt.ItemDataRole.UserRole) == file_path:
+                    target_row = r
+                    break
+            if target_row != -1:
+                break
+        if target_row == -1:
+            base = os.path.basename(file_path)
+            for r in range(table.rowCount()):
+                it = table.item(r, 1) or table.item(r, 0)
+                if it is not None and it.text() == base:
+                    target_row = r
+                    break
+        if target_row != -1:
+            table.selectRow(target_row)
+            item = table.item(target_row, 1) or table.item(target_row, 0)
+            if item is not None:
+                table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+            if hasattr(tab, '_on_selection_changed'):
+                tab._on_selection_changed()
+
+    def _collect_entries(self) -> list[dict]:
+        w = self._main_window
+        entries: list[dict] = []
+
+        # 1. Library tabs
+        for idx, name, kw in (
+            (0, "Videos", "tab library movies clips"),
+            (1, "Images", "tab library photos pictures"),
+            (2, "Audio", "tab library music tracks"),
+            (3, "PDFs", "tab library documents"),
+        ):
+            entries.append({
+                "category": "Tab",
+                "title": f"Go to {name}",
+                "subtitle": "Library tab",
+                "shortcut": "",
+                "keywords": kw,
+                "is_file": False,
+                "callback": lambda _i=idx: w._switch_page(_i),
+            })
+
+        # 2. Smart folders
+        for sf_name in sorted(getattr(w, 'smart_folders', {}).keys()):
+            entries.append({
+                "category": "Smart Folder",
+                "title": sf_name,
+                "subtitle": "Saved smart folder",
+                "shortcut": "",
+                "keywords": "smart folder filter query",
+                "is_file": False,
+                "callback": lambda _n=sf_name: w.switch_to_smart_folder(_n),
+            })
+
+        # 3. Core actions
+        def _reload_active():
+            tab = w._active_media_tab()
+            if tab is not None and hasattr(tab, '_on_load_files'):
+                tab._on_load_files()
+
+        actions = [
+            ("Add Folder to Active Library", "Browse and scan a folder", "Ctrl+O", "open import scan directory", w._on_shortcut_open_folder),
+            ("Reload Active Library", "Rescan current tab folders", "Ctrl+R", "refresh reload rescan", _reload_active),
+            ("Rename Presets", "Manage saved naming templates", "Ctrl+Shift+P", "template naming preset", w._open_preset_manager),
+            ("Preview Rename Changes", "Dry-run batch rename diff", "Ctrl+Shift+V", "dry run diff batch rename", w._open_preview_changes),
+            ("Library Dashboard", "Storage, codec & format analytics", "Ctrl+Shift+B", "stats analytics charts", w._open_library_dashboard),
+            ("Duplicate Resolver", "Side-by-side duplicate cleanup", "Ctrl+Alt+D", "dedupe cleanup exact", w._open_duplicate_resolver),
+            ("Find Exact Duplicates (Active Tab)", "Hash-match duplicates in current tab", "", "dedupe hash sha256", w._menu_find_duplicates),
+            ("Tag Editor", "Add, edit, or filter media tags", "Ctrl+Shift+T", "tags labels metadata", w._open_tag_editor),
+            ("Folder Profiles", "Auto-apply presets per folder", "Ctrl+Alt+P", "rules auto profile", w._open_folder_profiles),
+            ("Export Active Tab to CSV", "Save current media list as CSV", "Ctrl+E", "csv export spreadsheet", w._menu_export_csv),
+            ("Create Smart Folder", "Save a live filtered query", "", "smart folder new query", w._create_smart_folder_dialog),
+            ("Toggle Light / Dark Theme", "Switch studio appearance mode", "", "theme dark light appearance", w._toggle_theme_quick),
+            ("Toggle Global Mute", "Mute or unmute all media players", "", "mute sound audio volume", w._toggle_global_mute),
+            ("Toggle Settings Panel", "Open or close preferences drawer", "", "settings preferences config", w._toggle_settings),
+            ("Keyboard Shortcuts", "View full shortcut reference", "F1", "help shortcuts keys", w._show_shortcut_cheatsheet),
+        ]
+        for title, subtitle, shortcut, kw, cb in actions:
+            entries.append({
+                "category": "Action",
+                "title": title,
+                "subtitle": subtitle,
+                "shortcut": shortcut,
+                "keywords": kw,
+                "is_file": False,
+                "callback": cb,
+            })
+
+        # 4. Loaded files across tabs (bounded for instant response)
+        tab_specs = (
+            (0, "Video", getattr(w, 'video_tab', None)),
+            (1, "Image", getattr(w, 'image_tab', None)),
+            (2, "Audio", getattr(w, 'audio_tab', None)),
+            (3, "PDF", getattr(w, 'pdf_tab', None)),
+        )
+        file_cap = 2000
+        seen_files = 0
+        for idx, kind, tab in tab_specs:
+            if tab is None or seen_files >= file_cap:
+                continue
+            for mi in getattr(tab, 'media_infos', []):
+                if seen_files >= file_cap:
+                    break
+                fpath = getattr(mi, 'filepath', '') or getattr(mi, 'path', '')
+                fname = getattr(mi, 'filename', '') or os.path.basename(fpath)
+                if not fname or not fpath:
+                    continue
+                entries.append({
+                    "category": kind,
+                    "title": fname,
+                    "subtitle": os.path.basename(os.path.dirname(fpath)) or kind,
+                    "shortcut": "",
+                    "keywords": fpath,
+                    "is_file": True,
+                    "callback": lambda _i=idx, _t=tab, _p=fpath: self._jump_to_file(_i, _t, _p),
+                })
+                seen_files += 1
+
+        return entries
+
+    def _refresh_results(self, query: str):
+        self.results_list.clear()
+        q = query.strip()
+        scored = []
+        file_shown = 0
+        for idx, entry in enumerate(self._entries):
+            if not q and entry["is_file"]:
+                if file_shown >= 8:
+                    continue
+                file_shown += 1
+                scored.append((40, idx, entry))
+                continue
+            sc = self._score_match(q, entry["title"], entry["subtitle"], entry["keywords"])
+            if sc is not None:
+                # Slight boost for actions/tabs over files on equal score
+                boost = 0 if entry["is_file"] else 5
+                scored.append((sc + boost, -idx, entry))
+
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        for _sc, _neg_idx, entry in scored[:40]:
+            cat = entry["category"]
+            shortcut = f"   [{entry['shortcut']}]" if entry["shortcut"] else ""
+            sub = f" — {entry['subtitle']}" if entry["subtitle"] else ""
+            label = f"[{cat}]  {entry['title']}{sub}{shortcut}"
+            item = QListWidgetItem(label)
+            item.setData(self._ROLE_CALLBACK, entry["callback"])
+            item.setData(self._ROLE_CATEGORY, cat)
+            self.results_list.addItem(item)
+
+        if self.results_list.count() > 0:
+            self.results_list.setCurrentRow(0)
+
+    def _activate_item(self, item: QListWidgetItem | None):
+        if item is None:
+            return
+        cb = item.data(self._ROLE_CALLBACK)
+        self._pending_callback = cb
+        self.accept()
+
+    def execute_selected(self):
+        self._activate_item(self.results_list.currentItem())
+
+    def run_pending(self):
+        if callable(self._pending_callback):
+            cb = self._pending_callback
+            self._pending_callback = None
+            cb()
+
+    def eventFilter(self, obj, event):
+        if obj is self.search_input and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key == Qt.Key.Key_Down:
+                count = self.results_list.count()
+                if count > 0:
+                    row = (self.results_list.currentRow() + 1) % count
+                    self.results_list.setCurrentRow(row)
+                return True
+            if key == Qt.Key.Key_Up:
+                count = self.results_list.count()
+                if count > 0:
+                    row = (self.results_list.currentRow() - 1) % count
+                    self.results_list.setCurrentRow(row)
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.execute_selected()
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.reject()
+                return True
+        return super().eventFilter(obj, event)
+
+
 class MediaFlowWindow(QMainWindow):
     def __init__(self, *, defer_heavy_load: bool = False):
         super().__init__()
@@ -16445,6 +16732,13 @@ class MediaFlowWindow(QMainWindow):
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setMaximumWidth(220)
         header_layout.addWidget(self.progress_bar)
+        self.cmd_palette_button = QPushButton("Search commands…   Ctrl+K")
+        self.cmd_palette_button.setObjectName("headerCmdBtn")
+        self.cmd_palette_button.setToolTip("Open Command Palette (Ctrl+K)")
+        self.cmd_palette_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cmd_palette_button.setMinimumHeight(33)
+        self.cmd_palette_button.clicked.connect(self._open_command_palette)
+        header_layout.addWidget(self.cmd_palette_button)
         self.tools_button = QPushButton("Tools")
         self.tools_button.setObjectName("headerTools")
         self.tools_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -16997,6 +17291,23 @@ class MediaFlowWindow(QMainWindow):
         # a synchronous call per toggle froze the GUI on large libraries.
         self._debounced_save_state()
 
+    def _toggle_theme_quick(self):
+        """Quickly flip between Dark and Light modes (invoked from Command Palette)."""
+        curr_is_dark = getattr(self, 'current_theme', 'dark') == 'dark'
+        target = "Light" if curr_is_dark else "Dark"
+        idx = self.theme_combo.findText(target, Qt.MatchFlag.MatchFixedString)
+        if idx >= 0:
+            self.theme_combo.setCurrentIndex(idx)
+        else:
+            ThemeManager.apply_theme(self, target, self.accent_combo.currentData())
+            self._debounced_save_state()
+
+    def _open_command_palette(self):
+        """Open the global Ctrl+K Command Palette."""
+        dlg = CommandPaletteDialog(self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            dlg.run_pending()
+
     UI_SCALES = {"Compact": 0.85, "Normal": 1.0, "Large": 1.2}
 
     def _on_ui_size_changed(self, text):
@@ -17421,6 +17732,12 @@ class MediaFlowWindow(QMainWindow):
         shortcut_export.triggered.connect(lambda: _safe_call('_export_list_csv'))
         self.addAction(shortcut_export)
 
+        # Command Palette (Ctrl+K)
+        shortcut_palette = QAction("Command Palette", self)
+        shortcut_palette.setShortcut(QKeySequence("Ctrl+K"))
+        shortcut_palette.triggered.connect(self._open_command_palette)
+        self.addAction(shortcut_palette)
+
         # D1: F1 cheat sheet
         shortcut_help = QAction("Keyboard Shortcuts", self)
         shortcut_help.setShortcut(QKeySequence("F1"))
@@ -17458,6 +17775,10 @@ class MediaFlowWindow(QMainWindow):
         self.tools_button.setMenu(tools_menu)
         self._tools_menu = tools_menu
         self._tools_menu_actions = []
+        act_palette = QAction("Command Palette (Ctrl+K)", self)
+        act_palette.triggered.connect(self._open_command_palette)
+        tools_menu.addAction(act_palette)
+        tools_menu.addSeparator()
         for text, icon_name, slot_name in self._TOOLS_BAR_ACTIONS:
             act = QAction(get_vector_icon(icon_name, is_dark), text, self)
             act.triggered.connect(getattr(self, slot_name))
