@@ -2,14 +2,16 @@ use std::path::Path;
 
 /// Strips Windows extended-length prefix (\\?\ and \\?\UNC\) from a path string, case-insensitively.
 pub fn strip_extended_prefix(path_str: &str) -> String {
-    if path_str.len() >= 8
-        && (path_str[..8].eq_ignore_ascii_case(r"\\?\UNC\")
-            || path_str[..8].eq_ignore_ascii_case("//?/UNC/"))
+    // Compare raw bytes so multi-byte UTF-8 paths never panic on byte-index slicing.
+    let bytes = path_str.as_bytes();
+    if bytes.len() >= 8
+        && (bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\")
+            || bytes[..8].eq_ignore_ascii_case(b"//?/UNC/"))
     {
         format!(r"\\{}", &path_str[8..])
-    } else if path_str.len() >= 4
-        && (path_str[..4].eq_ignore_ascii_case(r"\\?\")
-            || path_str[..4].eq_ignore_ascii_case("//?/"))
+    } else if bytes.len() >= 4
+        && (bytes[..4].eq_ignore_ascii_case(br"\\?\")
+            || bytes[..4].eq_ignore_ascii_case(b"//?/"))
     {
         path_str[4..].to_string()
     } else {
@@ -64,6 +66,9 @@ mod tests {
         assert_eq!(strip_extended_prefix("//?/UNC/server/share/file.mp4"), r"\\server/share/file.mp4");
         assert_eq!(strip_extended_prefix(r"C:\normal\path.txt"), r"C:\normal\path.txt");
         assert_eq!(strip_extended_prefix("/unix/style/path"), "/unix/style/path");
+        // Multi-byte UTF-8 paths where byte 4 or 8 falls mid-codepoint must not panic.
+        assert_eq!(strip_extended_prefix("日本語/clip.mp4"), "日本語/clip.mp4");
+        assert_eq!(strip_extended_prefix("aééé.mp4"), "aééé.mp4");
     }
 
     #[test]

@@ -73,6 +73,7 @@ DEFAULT_NAMING_FIELDS_ORDERED = ["Name", "Duration", "Resolution", "Rating", "Ta
 # Lock to serialize OpenCV calls (FFmpeg backend is not guaranteed thread-safe)
 _CV_LOCK = threading.Lock()
 _THUMB_CV_EXECUTOR = None
+_THUMB_EXECUTOR_LOCK = threading.Lock()
 
 # Cross-platform base font resolved at startup
 if sys.platform == "win32":
@@ -1260,9 +1261,11 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
             import concurrent.futures
             global _THUMB_CV_EXECUTOR
             if _THUMB_CV_EXECUTOR is None:
-                _THUMB_CV_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=4, thread_name_prefix="mf-thumb"
-                )
+                with _THUMB_EXECUTOR_LOCK:
+                    if _THUMB_CV_EXECUTOR is None:
+                        _THUMB_CV_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                            max_workers=4, thread_name_prefix="mf-thumb"
+                        )
             try:
                 fut = _THUMB_CV_EXECUTOR.submit(_extract_video_frame)
                 frame = fut.result(timeout=4.0)
@@ -1429,9 +1432,14 @@ def _exif_datetime_original(filepath: str) -> datetime | None:
                 return vals
 
             got = walk_ifd(ifd0, {0x9003, 0x9004, 0x0132})
-            raw = got.get(0x9003) or got.get(0x9004) or got.get(0x0132)
-            if raw:
-                return datetime.strptime(raw.strip()[:19], "%Y:%m:%d %H:%M:%S")
+            for tag_id in (0x9003, 0x9004, 0x0132):
+                raw = got.get(tag_id)
+                if not raw:
+                    continue
+                try:
+                    return datetime.strptime(raw.strip()[:19], "%Y:%m:%d %H:%M:%S")
+                except ValueError:
+                    continue
     except Exception as e:
         logger.debug("_exif_datetime_original failed for %s: %s", filepath, e)
         return None
@@ -12990,7 +12998,7 @@ class MediaTab(QWidget):
                     while os.path.exists(target):
                         target = f"{b}_{counter}{x}"
                         counter += 1
-                shutil.move(sidecar, target)
+                _safe_rename_file(sidecar, target, allow_cross_device=True)
                 moved.append((sidecar, target))
             except OSError as e:
                 failed += 1
@@ -14528,7 +14536,7 @@ class MediaTab(QWidget):
                 for o_, n_ in reversed(last.get('extra') or []):
                     if os.path.exists(n_) and (not os.path.exists(o_) or _same_file_path(n_, o_)):
                         try:
-                            shutil.move(n_, o_)
+                            _safe_rename_file(n_, o_, allow_cross_device=True)
                             extra_done.append((o_, n_))
                         except OSError as e_:
                             logger.warning("Undo sidecar (%s -> %s): %s", n_, o_, e_)
@@ -14624,7 +14632,7 @@ class MediaTab(QWidget):
                 for o_, n_ in (last.get('extra') or []):
                     if os.path.exists(o_) and (not os.path.exists(n_) or _same_file_path(o_, n_)):
                         try:
-                            shutil.move(o_, n_)
+                            _safe_rename_file(o_, n_, allow_cross_device=True)
                             extra_done.append((o_, n_))
                         except OSError as e_:
                             logger.warning("Redo sidecar (%s -> %s): %s", o_, n_, e_)
@@ -16282,16 +16290,22 @@ class CommandPaletteDialog(QDialog):
         w._switch_page(tab_index)
         if getattr(tab, 'search_input', None) is not None and tab.search_input.text().strip():
             tab.search_input.clear()
+            if hasattr(tab, '_apply_filter'):
+                tab._apply_filter()
         table = getattr(tab, 'table', None)
         if table is None:
             return
+        col_fn = getattr(tab, 'COL_FILENAME', 1)
         target_row = -1
         for r in range(table.rowCount()):
-            for col in (0, 1):
+            info = tab._get_row_info(r) if hasattr(tab, '_get_row_info') else None
+            if info is not None and getattr(info, 'filepath', None):
+                if _same_file_path(info.filepath, file_path):
+                    target_row = r
+                    break
+            for col in (col_fn, 1, 0):
                 it = table.item(r, col)
-                if it is None:
-                    continue
-                if it.data(Qt.ItemDataRole.UserRole) == file_path:
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) == file_path:
                     target_row = r
                     break
             if target_row != -1:
@@ -16299,13 +16313,13 @@ class CommandPaletteDialog(QDialog):
         if target_row == -1:
             base = os.path.basename(file_path)
             for r in range(table.rowCount()):
-                it = table.item(r, 1) or table.item(r, 0)
+                it = table.item(r, col_fn) or table.item(r, 1) or table.item(r, 0)
                 if it is not None and it.text() == base:
                     target_row = r
                     break
         if target_row != -1:
             table.selectRow(target_row)
-            item = table.item(target_row, 1) or table.item(target_row, 0)
+            item = table.item(target_row, col_fn) or table.item(target_row, 1) or table.item(target_row, 0)
             if item is not None:
                 table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
             if hasattr(tab, '_on_selection_changed'):
@@ -16333,7 +16347,8 @@ class CommandPaletteDialog(QDialog):
             })
 
         # 2. Smart folders
-        for sf_name in sorted(getattr(w, 'smart_folders', {}).keys()):
+        sf_map = getattr(w, 'smart_folder_nav_items', None) or getattr(w, 'smart_folder_tabs', None) or {}
+        for sf_name in sorted(sf_map.keys()):
             entries.append({
                 "category": "Smart Folder",
                 "title": sf_name,

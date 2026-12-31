@@ -519,3 +519,156 @@ def test_command_palette_fuzzy_filter_actions_tabs_and_file_jump(qtbot, tmp_path
     assert win.current_theme != initial_theme
 
     win.close()
+
+
+# ─── Code Review Regression Tests ─────────────────────────────────────────────
+
+
+def test_command_palette_lists_smart_folders(qtbot, monkeypatch):
+    """CommandPaletteDialog includes saved Smart Folders from MediaFlowWindow."""
+    import mediaflow as mf
+
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+
+    win.add_smart_folder("Top Rated 4K", "video", "rating:>=8")
+    dlg = mf.CommandPaletteDialog(win)
+    qtbot.addWidget(dlg)
+    dlg.search_input.setText("Top Rated 4K")
+
+    labels = [dlg.results_list.item(i).text() for i in range(dlg.results_list.count())]
+    assert any("[Smart Folder]" in lbl and "Top Rated 4K" in lbl for lbl in labels)
+    win.close()
+
+
+def test_command_palette_jump_to_file_disambiguates_duplicate_filenames(qtbot, tmp_path, monkeypatch):
+    """CommandPaletteDialog._jump_to_file selects the exact row by MediaInfo.filepath, not bare filename."""
+    from PyQt6.QtWidgets import QTableWidgetItem
+    from PyQt6.QtCore import Qt
+    import mediaflow as mf
+
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+
+    dir_a = tmp_path / "folder_a"
+    dir_b = tmp_path / "folder_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    p_a = str(dir_a / "clip.mp4")
+    p_b = str(dir_b / "clip.mp4")
+
+    mi_a = mf.MediaInfo(p_a, media_type="video", cached_data={"is_valid": True, "size_bytes": 100})
+    mi_b = mf.MediaInfo(p_b, media_type="video", cached_data={"is_valid": True, "size_bytes": 200})
+    win.video_tab.media_infos = [mi_a, mi_b]
+    win.video_tab.table.setRowCount(2)
+    for row, mi in enumerate((mi_a, mi_b)):
+        item = QTableWidgetItem(mi.filename)
+        item.setData(Qt.ItemDataRole.UserRole, mi)
+        win.video_tab.table.setItem(row, win.video_tab.COL_FILENAME, item)
+
+    dlg = mf.CommandPaletteDialog(win)
+    qtbot.addWidget(dlg)
+    dlg._jump_to_file(0, win.video_tab, p_b)
+
+    assert win.video_tab.table.currentRow() == 1
+    win.close()
+
+
+def test_generate_thumbnail_executor_init_is_thread_safe(monkeypatch):
+    """Concurrent generate_thumbnail calls must initialize only a single ThreadPoolExecutor."""
+    import concurrent.futures
+    import threading
+    import time
+    import mediaflow as mf
+
+    created = []
+    orig_tpe = concurrent.futures.ThreadPoolExecutor
+
+    class CountingExecutor:
+        def __init__(self, *args, **kwargs):
+            time.sleep(0.02)
+            created.append(self)
+
+        def submit(self, fn, *args, **kwargs):
+            fut = concurrent.futures.Future()
+            fut.set_result(None)
+            return fut
+
+    class DummyCv2:
+        pass
+
+    monkeypatch.setattr(mf, "_THUMB_CV_EXECUTOR", None)
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", CountingExecutor)
+    monkeypatch.setattr(mf, "_get_cv2", lambda: DummyCv2())
+    monkeypatch.setattr(mf, "_get_np", lambda: object())
+
+    barrier = threading.Barrier(4)
+    def worker():
+        barrier.wait()
+        mf.generate_thumbnail("dummy.mp4", media_type="video", width=64, height=36)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(created) == 1
+
+
+def test_exif_datetime_falls_back_when_original_is_zeroed(tmp_path):
+    """_exif_datetime_original falls back to DateTime (0x0132) when DateTimeOriginal (0x9003) is 0000:00:00."""
+    import struct
+    from datetime import datetime
+    import mediaflow as mf
+
+    # Build a minimal valid little-endian TIFF with 2 IFD0 ASCII tags:
+    # 0x9003 = "0000:00:00 00:00:00\0" (invalid) and 0x0132 = "2025:06:15 14:30:00\0" (valid)
+    val_bad = b"0000:00:00 00:00:00\x00"
+    val_good = b"2025:06:15 14:30:00\x00"
+    ifd_offset = 8
+    # 2 entries * 12 bytes + 2 byte count + 4 byte next-IFD = 30 bytes -> data starts at 8 + 30 = 38
+    off_bad = 38
+    off_good = off_bad + len(val_bad)
+    tiff = bytearray()
+    tiff += b"II" + struct.pack("<HI", 42, ifd_offset)
+    tiff += struct.pack("<H", 2)
+    tiff += struct.pack("<HHII", 0x9003, 2, len(val_bad), off_bad)
+    tiff += struct.pack("<HHII", 0x0132, 2, len(val_good), off_good)
+    tiff += struct.pack("<I", 0)
+    tiff += val_bad + val_good
+
+    img_path = tmp_path / "zeroed_exif.tif"
+    img_path.write_bytes(bytes(tiff))
+
+    assert mf._exif_datetime_original(str(img_path)) == datetime(2025, 6, 15, 14, 30, 0)
+
+
+def test_move_sidecars_uses_safe_rename_for_case_only(qtbot, tmp_path, monkeypatch):
+    """_move_sidecars delegates to _safe_rename_file so case-only sidecar renames don't break on Windows/macOS."""
+    import mediaflow as mf
+
+    tab = mf.MediaTab("video")
+    qtbot.addWidget(tab)
+
+    vid = tmp_path / "clip.mp4"
+    srt = tmp_path / "clip.srt"
+    vid.write_bytes(b"v")
+    srt.write_bytes(b"s")
+
+    calls = []
+    orig_safe = mf._safe_rename_file
+
+    def spy_safe(src, dst, **kwargs):
+        calls.append((src, dst, kwargs))
+        return orig_safe(src, dst, **kwargs)
+
+    monkeypatch.setattr(mf, "_safe_rename_file", spy_safe)
+    moved = tab._move_sidecars(str(vid), str(tmp_path / "Clip.mp4"), ".mp4")
+    assert len(moved) == 1
+    assert len(calls) == 1
+    assert calls[0][2].get("allow_cross_device") is True
