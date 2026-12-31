@@ -2456,6 +2456,53 @@ def test_generate_thumbnail_audio():
         assert thumb_art.width() == 120 and thumb_art.height() == 68
 
 
+def test_fallback_record_art_is_centered_and_not_clipped():
+    """The fallback vinyl record must be centered at every aspect ratio."""
+    import mediaflow as mf
+
+    for w, h, r in [(130, 74, 3), (48, 48, 6), (280, 280, 5), (200, 114, 5)]:
+        img = mf._fallback_record_image(w, h, r)
+        assert not img.isNull()
+        xs, ys = [], []
+        for y in range(h):
+            for x in range(w):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 200 and c.red() < 90 and c.green() < 100 and c.blue() < 100:
+                    xs.append(x)
+                    ys.append(y)
+        assert xs and ys
+        # Disc midpoint matches the canvas center (within 1px rounding).
+        assert abs((min(xs) + max(xs)) / 2.0 - w / 2.0) <= 1.0
+        assert abs((min(ys) + max(ys)) / 2.0 - h / 2.0) <= 1.0
+        # Fully inside the canvas — never clipped against an edge.
+        assert min(xs) > 0 and max(xs) < w - 1
+        assert min(ys) > 0 and max(ys) < h - 1
+
+
+def test_generate_thumbnail_audio_cover_fills_rounded_cell():
+    """Real cover art fills the thumbnail cell instead of letterboxing."""
+    import tempfile, os
+    import mediaflow as mf
+    from PyQt6.QtGui import QImage, QColor
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        audio_path = os.path.join(tmpdir, "track.mp3")
+        with open(audio_path, "wb") as f:
+            f.write(b"audio-bytes")
+        # Tall cover art in a wide thumbnail cell.
+        cover = QImage(60, 200, QImage.Format.Format_RGB32)
+        cover.fill(QColor("#a855f7"))
+        cover.save(os.path.join(tmpdir, "cover.png"), "PNG")
+
+        thumb = mf.generate_thumbnail(audio_path, media_type='audio', width=130, height=74)
+        assert thumb is not None and thumb.width() == 130 and thumb.height() == 74
+        # Left/right mid-edges are opaque: art covers the full width.
+        assert thumb.pixelColor(2, 37).alpha() > 200
+        assert thumb.pixelColor(127, 37).alpha() > 200
+        # Corners are rounded (mostly transparent).
+        assert thumb.pixelColor(0, 0).alpha() < 64
+
+
 def test_native_audio_player_window_pool_and_navigation(qtbot):
     """Verify NativeAudioPlayerWindow pool navigation, shuffle, and repeat modes."""
     import tempfile, os

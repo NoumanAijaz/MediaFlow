@@ -105,7 +105,7 @@ from PyQt6.QtGui import (
     QFont, QColor, QIcon, QPalette, QPainter,
     QAction, QPixmap, QKeySequence, QImage, QBrush, QGuiApplication,
     QPen, QPainterPath, QCursor, QImageReader, QPolygon, QLinearGradient,
-    QImageIOHandler, QTransform
+    QRadialGradient, QImageIOHandler, QTransform
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -981,21 +981,21 @@ def _format_time_ms(ms: int) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
-def _rounded_pixmap(source: QPixmap | QImage, width: int, height: int, radius: int = 12) -> QPixmap:
-    """Scale source smoothly to width x height and apply rounded corner mask."""
-    if isinstance(source, QImage):
-        src_pixmap = QPixmap.fromImage(source)
-    else:
-        src_pixmap = source
-    if src_pixmap.isNull():
-        target = QPixmap(width, height)
-        target.fill(Qt.GlobalColor.transparent)
+def _rounded_image(source: QImage, width: int, height: int, radius: int = 12) -> QImage:
+    """Scale an image to cover width x height and apply a rounded-corner mask.
+
+    Returns a QImage so it is safe to call from worker threads.
+    """
+    target = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    target.fill(Qt.GlobalColor.transparent)
+    if source is None or source.isNull():
         return target
 
-    scaled = src_pixmap.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-    target = QPixmap(width, height)
-    target.fill(Qt.GlobalColor.transparent)
-
+    scaled = source.scaled(
+        width, height,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
     painter = QPainter(target)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     path = QPainterPath()
@@ -1003,13 +1003,22 @@ def _rounded_pixmap(source: QPixmap | QImage, width: int, height: int, radius: i
     painter.setClipPath(path)
     x = (width - scaled.width()) // 2
     y = (height - scaled.height()) // 2
-    painter.drawPixmap(x, y, scaled)
+    painter.drawImage(x, y, scaled)
     painter.end()
     return target
 
 
+def _rounded_pixmap(source: QPixmap | QImage, width: int, height: int, radius: int = 12) -> QPixmap:
+    """Scale source smoothly to width x height and apply rounded corner mask."""
+    if isinstance(source, QImage):
+        img = source
+    else:
+        img = source.toImage() if not source.isNull() else QImage()
+    return QPixmap.fromImage(_rounded_image(img, width, height, radius))
+
+
 def _fallback_record_image(width: int, height: int, radius: int) -> QImage:
-    """Draw a grooved record on a muted green sleeve for tracks without cover art."""
+    """Draw a centered grooved vinyl record on a soft sage sleeve for tracks without cover art."""
     pix = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
     pix.fill(Qt.GlobalColor.transparent)
     if pix.isNull():
@@ -1020,21 +1029,83 @@ def _fallback_record_image(width: int, height: int, radius: int) -> QImage:
     clip = QPainterPath()
     clip.addRoundedRect(QRectF(0, 0, width, height), radius, radius)
     painter.setClipPath(clip)
-    painter.fillRect(pix.rect(), QColor("#849F93"))
+
+    # Sleeve: soft diagonal sage gradient with a gentle top-left light.
+    sleeve = QLinearGradient(0, 0, width, height)
+    sleeve.setColorAt(0.0, QColor("#96B0A4"))
+    sleeve.setColorAt(0.55, QColor("#829D90"))
+    sleeve.setColorAt(1.0, QColor("#6C877B"))
+    painter.fillRect(pix.rect(), sleeve)
+
+    glow = QRadialGradient(width * 0.18, height * 0.10, max(width, height) * 0.95)
+    glow.setColorAt(0.0, QColor(255, 255, 255, 36))
+    glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.fillRect(pix.rect(), glow)
+
+    # Always center the record so every aspect ratio (wide thumbnail, square
+    # player art) looks balanced and the disc never clips against an edge.
     size = min(width, height)
-    center = QPointF(width * .60, height * .55)
+    center = QPointF(width / 2.0, height / 2.0)
+    disc_r = size * 0.385
+
+    # Soft contact shadow beneath the record.
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#23312E"))
-    painter.drawEllipse(center, size * .44, size * .44)
+    shadow = QRadialGradient(center.x(), center.y() + disc_r * 0.08, disc_r * 1.14)
+    shadow.setColorAt(0.0, QColor(16, 28, 24, 95))
+    shadow.setColorAt(0.80, QColor(16, 28, 24, 72))
+    shadow.setColorAt(1.0, QColor(16, 28, 24, 0))
+    painter.setBrush(QBrush(shadow))
+    painter.drawEllipse(center, disc_r * 1.14, disc_r * 1.14)
+
+    # Vinyl disc with subtle sheen gradient.
+    vinyl = QRadialGradient(center.x() - disc_r * 0.35, center.y() - disc_r * 0.38, disc_r * 1.7)
+    vinyl.setColorAt(0.0, QColor("#3A4742"))
+    vinyl.setColorAt(0.45, QColor("#232D2A"))
+    vinyl.setColorAt(1.0, QColor("#151C1A"))
+    painter.setBrush(QBrush(vinyl))
+    painter.drawEllipse(center, disc_r, disc_r)
+
+    # Grooves: thin concentric rings.
+    groove_pen = QPen(QColor(255, 255, 255, 26))
+    groove_pen.setWidthF(max(0.6, disc_r * 0.012))
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(QColor("#42534C"), max(.65, size / 420)))
-    for fraction in (.21, .25, .29, .33, .37, .405):
-        painter.drawEllipse(center, size * fraction, size * fraction)
+    painter.setPen(groove_pen)
+    n_grooves = 7 if size >= 64 else 4
+    for i in range(n_grooves):
+        t = i / max(1, n_grooves - 1)
+        frac = 0.47 + (0.90 - 0.47) * t
+        painter.drawEllipse(center, disc_r * frac, disc_r * frac)
+
+    # Gloss highlights on the upper rim.
+    sheen_rect = QRectF(center.x() - disc_r, center.y() - disc_r, disc_r * 2, disc_r * 2)
+    sheen_pen = QPen(QColor(255, 255, 255, 48))
+    sheen_pen.setWidthF(max(1.0, disc_r * 0.06))
+    sheen_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(sheen_pen)
+    painter.drawArc(sheen_rect, 118 * 16, 46 * 16)
+    sheen_pen.setColor(QColor(255, 255, 255, 30))
+    sheen_pen.setWidthF(max(0.8, disc_r * 0.035))
+    painter.setPen(sheen_pen)
+    painter.drawArc(sheen_rect, 205 * 16, 30 * 16)
+
+    # Warm cream center label with a thin ring and spindle hole.
+    label_r = disc_r * 0.34
+    label = QRadialGradient(center.x() - label_r * 0.4, center.y() - label_r * 0.4, label_r * 1.6)
+    label.setColorAt(0.0, QColor("#EFE6C8"))
+    label.setColorAt(1.0, QColor("#D3C69C"))
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#DDD2AB"))
-    painter.drawEllipse(center, size * .145, size * .145)
+    painter.setBrush(QBrush(label))
+    painter.drawEllipse(center, label_r, label_r)
+
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    ring_pen = QPen(QColor("#B8A97C"))
+    ring_pen.setWidthF(max(0.6, label_r * 0.09))
+    painter.setPen(ring_pen)
+    painter.drawEllipse(center, label_r * 0.92, label_r * 0.92)
+
+    painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor("#27342E"))
-    painter.drawEllipse(center, size * .018, size * .018)
+    painter.drawEllipse(center, max(1.0, disc_r * 0.06), max(1.0, disc_r * 0.06))
     painter.end()
     return pix
 
@@ -1053,16 +1124,14 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
     try:
         if width <= 0 or height <= 0: return None
         if media_type == 'audio':
+            radius = max(2, round(min(width, height) * 0.04))
             art_img = _extract_album_art_image(filepath)
             if art_img is not None and not art_img.isNull():
-                qimg_scaled = art_img.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-                canvas.fill(Qt.GlobalColor.transparent)
-                with QPainter(canvas) as painter:
-                    painter.drawImage((width - qimg_scaled.width()) // 2, (height - qimg_scaled.height()) // 2, qimg_scaled)
-                return canvas
+                # Cover-fill the cell with rounded corners so real artwork
+                # matches the fallback sleeve instead of letterboxing.
+                return _rounded_image(art_img, width, height, radius)
 
-            return _fallback_record_image(width, height, 3)
+            return _fallback_record_image(width, height, radius)
         if media_type == 'pdf':
             img = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
             img.fill(QColor("#253031"))
@@ -15148,16 +15217,14 @@ class MediaTab(QWidget):
         elif info.media_type == 'audio':
             self.preview_stack.setCurrentIndex(0)
             self.preview_controls.setVisible(self.audio_player_bar is None)
-            placeholder_pix = QPixmap(290, 220)
             main_win = self.window()
             is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark'
-            placeholder_pix.fill(self.palette().alternateBase().color())
-            audio_icon = get_vector_icon('audio', is_dark)
-            icon_px = audio_icon.pixmap(64, 64)
-            with QPainter(placeholder_pix) as painter:
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.drawPixmap((290 - 64) // 2, (220 - 64) // 2, icon_px)
-            self.preview_image.setPixmap(placeholder_pix)
+            art_img = _extract_album_art_image(filepath)
+            if art_img is not None and not art_img.isNull():
+                preview_img = _rounded_image(art_img, 290, 220, 8)
+            else:
+                preview_img = _fallback_record_image(290, 220, 8)
+            self.preview_image.setPixmap(QPixmap.fromImage(preview_img))
             if self.audio_player_bar is not None:
                 return
             self.player.setSource(QUrl.fromLocalFile(filepath))
