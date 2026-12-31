@@ -52,6 +52,7 @@ DEFAULT_NAMING_FIELDS_ORDERED = ["Name", "Duration", "Resolution", "Rating", "Ta
 
 # Lock to serialize OpenCV calls (FFmpeg backend is not guaranteed thread-safe)
 _CV_LOCK = threading.Lock()
+_THUMB_CV_EXECUTOR = None
 
 # Cross-platform base font resolved at startup
 if sys.platform == "win32":
@@ -93,7 +94,7 @@ from PyQt6.QtWidgets import (
     QFormLayout, QGroupBox, QStackedWidget, QListWidget, QListWidgetItem,
     QStyledItemDelegate, QSlider, QScrollArea, QStyle, QSpinBox, QDoubleSpinBox,
     QSplitter, QSizePolicy, QInputDialog, QTableWidgetSelectionRange, QDateEdit,
-    QGraphicsDropShadowEffect, QStyleOptionSlider, QToolBar, QTreeWidget, QTreeWidgetItem
+    QGraphicsDropShadowEffect, QStyleOptionSlider, QTreeWidget, QTreeWidgetItem
 )
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, pyqtSlot, QPropertyAnimation, QEasingCurve,
@@ -104,7 +105,7 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtGui import (
     QFont, QColor, QIcon, QPalette, QPainter,
     QAction, QPixmap, QKeySequence, QImage, QBrush, QGuiApplication,
-    QPen, QPainterPath, QCursor, QImageReader, QPolygon, QLinearGradient,
+    QPen, QPainterPath, QCursor, QImageReader, QLinearGradient,
     QRadialGradient, QImageIOHandler, QTransform
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
@@ -246,7 +247,7 @@ def update_metadata_cache(entries_to_add: dict, paths_to_delete: list = None, no
                     fd, temp_path = tempfile.mkstemp(dir=CONFIG_DIR, prefix='scan_cache.', suffix='.tmp')
                     try:
                         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                            json.dump(current_cache, f, ensure_ascii=False, indent=2)
+                            json.dump(current_cache, f, ensure_ascii=False, separators=(',', ':'))
                             f.flush()
                             os.fsync(f.fileno())
                         os.replace(temp_path, cache_path)  # atomic on both Windows and POSIX
@@ -401,6 +402,51 @@ def _same_file_path(path_a: str, path_b: str) -> bool:
         return os.path.samefile(strip_extended_prefix(path_a), strip_extended_prefix(path_b))
     except (OSError, ValueError):
         return _abs_path_key(path_a) == _abs_path_key(path_b)
+
+
+def _safe_rename_file(src: str, dst: str, *, allow_cross_device: bool = False) -> None:
+    """Rename or move `src` to `dst`, safely handling case-only renames with rollback.
+
+    On case-insensitive filesystems (Windows NTFS, macOS APFS), renaming
+    "clip.mp4" -> "Clip.mp4" directly can fail or silently no-op; we hop
+    through a unique temporary name and roll back if step 2 fails.
+    """
+    same_file = _same_file_path(src, dst)
+    if same_file and os.path.abspath(src) != os.path.abspath(dst):
+        tmp_dst = dst + f".__mf_tmp_{random.randint(10000, 99999)}__"
+        os.rename(src, tmp_dst)
+        try:
+            os.rename(tmp_dst, dst)
+        except Exception:
+            if os.path.exists(tmp_dst):
+                try:
+                    os.rename(tmp_dst, src)
+                except Exception as rb_err:
+                    logger.error("Case-only rename rollback failed (%s -> %s): %s", tmp_dst, src, rb_err)
+            raise
+    elif allow_cross_device:
+        shutil.move(src, dst)
+    else:
+        os.rename(src, dst)
+
+
+def _safe_single_shot(delay_ms: int, owner: QObject, callback) -> None:
+    """Schedule a QTimer.singleShot that safely no-ops if `owner` was destroyed."""
+    def _runner():
+        try:
+            if owner is None:
+                return
+            try:
+                from PyQt6 import sip as _sip
+                if _sip.isdeleted(owner):
+                    return
+            except Exception:
+                pass
+            callback()
+        except RuntimeError:
+            # Widget/QObject was deleted before the timer fired.
+            pass
+    QTimer.singleShot(delay_ms, _runner)
 
 
 def _renamed_extension(dst: str, current_ext: str) -> str:
@@ -1146,49 +1192,44 @@ def generate_thumbnail(filepath: str, media_type: str = 'video', width: int = 12
             def _extract_video_frame():
                 cap = None
                 try:
-                    with _CV_LOCK:
-                        cap = cv2.VideoCapture(filepath)
+                    # Use a thread-local VideoCapture without holding _CV_LOCK across
+                    # blocking cap.read() calls: if a corrupted file hangs past the 4s
+                    # timeout, holding _CV_LOCK would deadlock every future OpenCV call.
+                    cap = cv2.VideoCapture(filepath)
                     if not cap.isOpened():
                         return None
-                    with _CV_LOCK:
-                        total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                    total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
                     if math.isfinite(total_frames) and total_frames > 0:
                         target_frame = int(total_frames * 0.1)
                     else:
                         target_frame = 0
-                    with _CV_LOCK:
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-                        ret, f = cap.read()
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                    ret, f = cap.read()
                     if not ret or f is None:
-                        with _CV_LOCK:
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                            ret, f = cap.read()
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        ret, f = cap.read()
                     return f if ret else None
                 finally:
                     if cap is not None:
                         try:
-                            with _CV_LOCK:
-                                cap.release()
+                            cap.release()
                         except Exception:
-                            try:
-                                cap.release()
-                            except Exception:
-                                pass
+                            pass
 
-            # Run with 4.0s timeout to guard against hung/corrupted video containers.
-            # The executor must NOT be used as a context manager: __exit__ calls
-            # shutdown(wait=True), which blocks until the (hung) extraction thread
-            # finishes and defeats the timeout entirely.
+            # Run on a shared bounded executor with a 4.0s timeout to guard against
+            # hung/corrupted video containers without spawning a new OS thread per file.
             import concurrent.futures
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            global _THUMB_CV_EXECUTOR
+            if _THUMB_CV_EXECUTOR is None:
+                _THUMB_CV_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="mf-thumb"
+                )
             try:
-                fut = executor.submit(_extract_video_frame)
+                fut = _THUMB_CV_EXECUTOR.submit(_extract_video_frame)
                 frame = fut.result(timeout=4.0)
             except (concurrent.futures.TimeoutError, Exception) as e:
                 logger.warning("Video frame extraction timed out or failed for %s: %s", filepath, e)
                 frame = None
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
             ret = frame is not None
         else:
             try:
@@ -5980,9 +6021,14 @@ class NativeAudioPlayerWindow(QMainWindow):
     def _edit_audio_tags(self):
         if hasattr(self, 'filepath') and self.filepath:
             try:
+                saved_pos = self.player.position()
+                was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                # Release OS file handle before mutagen writes tags (prevents Windows PermissionError).
+                self.player.stop()
+                self.player.setSource(QUrl())
                 dlg = AudioTagEditorDialog(self.filepath, self)
                 dlg.exec()
-                self.load_track(self.filepath, start_pos_ms=self.player.position(), auto_play=self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+                self.load_track(self.filepath, start_pos_ms=saved_pos, auto_play=was_playing)
             except Exception as e:
                 logger.debug("Failed opening tag editor: %s", e)
 
@@ -6031,6 +6077,12 @@ class NativeAudioPlayerWindow(QMainWindow):
             self.player.setAudioOutput(None)
         except (TypeError, RuntimeError):
             pass
+        if getattr(self, 'parent_window', None) and hasattr(self.parent_window, '_native_players'):
+            try:
+                if self in self.parent_window._native_players:
+                    self.parent_window._native_players.remove(self)
+            except Exception:
+                pass
         super().closeEvent(event)
 
 
@@ -9123,7 +9175,8 @@ class DuplicateScanWorker(QThread):
                             return self._emit(groups, skipped)
                         h = calculate_file_hash(entries[i]['path'], head_only=True)
                         if h:
-                            head_map.setdefault(h, []).append(i)
+                            file_sz = int(entries[i].get('size', 0) or 0)
+                            head_map.setdefault((file_sz, h), []).append(i)
                         else:
                             skipped += 1
                         done += 1
@@ -10412,7 +10465,7 @@ class MediaTab(QWidget):
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.verticalScrollBar().valueChanged.connect(self._load_visible_widgets)
         self.table.verticalScrollBar().rangeChanged.connect(lambda min_val, max_val: self._load_visible_widgets())
-        header.sectionClicked.connect(lambda: QTimer.singleShot(50, self._load_visible_widgets))
+        header.sectionClicked.connect(lambda: _safe_single_shot(50, self, self._load_visible_widgets))
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.table)
         self.grid_view = QListWidget()
@@ -13515,7 +13568,7 @@ class MediaTab(QWidget):
             QApplication.clipboard().setText(info.filepath)
             self.status_label.setText("Path copied to clipboard")
             self._show_toast("Path copied to clipboard", 'success')
-            QTimer.singleShot(2000, lambda: self.status_label.setText("Ready"))
+            _safe_single_shot(2000, self, lambda: self.status_label.setText("Ready") if self.status_label.text() == "Path copied to clipboard" else None)
 
     def _remove_row_from_list(self, row: int, user_initiated: bool = True):
         info = self._get_row_info(row)
@@ -13720,20 +13773,7 @@ class MediaTab(QWidget):
         self.table.setSortingEnabled(False)
         self._release_file_locks([src])
         try:
-            if sys.platform == "win32" and same_file and os.path.abspath(src) != os.path.abspath(dst):
-                tmp_dst = dst + f".__mf_tmp_{random.randint(10000, 99999)}__"
-                os.rename(src, tmp_dst)
-                try:
-                    os.rename(tmp_dst, dst)
-                except Exception:
-                    if os.path.exists(tmp_dst):
-                        try:
-                            os.rename(tmp_dst, src)
-                        except Exception:
-                            pass
-                    raise
-            else:
-                os.rename(src, dst)
+            _safe_rename_file(src, dst)
         except Exception as e:
             self.table.setSortingEnabled(was_sorting)
             QMessageBox.warning(self, "Rename Error", f"Cannot rename file:\n{e}")
@@ -13862,20 +13902,7 @@ class MediaTab(QWidget):
                         continue
                     claimed_targets.add(_abs_path_key(dst))
                     try:
-                        if sys.platform == "win32" and same_file and os.path.abspath(src) != os.path.abspath(dst):
-                            tmp_dst = dst + f".__mf_tmp_{random.randint(10000, 99999)}__"
-                            os.rename(src, tmp_dst)
-                            try:
-                                os.rename(tmp_dst, dst)
-                            except Exception:
-                                if os.path.exists(tmp_dst):
-                                    try:
-                                        os.rename(tmp_dst, src)
-                                    except Exception:
-                                        pass
-                                raise
-                        else:
-                            os.rename(src, dst)
+                        _safe_rename_file(src, dst)
                         info.filepath = dst
                         info.filename = os.path.basename(dst)
                         # Renaming never changes the file type: keep the known
@@ -13969,7 +13996,7 @@ class MediaTab(QWidget):
         if os.path.exists(dst) and (not os.path.exists(src) or same_file):
             self._release_file_locks([dst, src])
             try:
-                shutil.move(dst, src)
+                _safe_rename_file(dst, src, allow_cross_device=True)
                 # Revert sidecar moves (best-effort; failures never block undo)
                 extra_done = []
                 for o_, n_ in reversed(last.get('extra') or []):
@@ -14066,7 +14093,7 @@ class MediaTab(QWidget):
         if os.path.exists(src) and (not os.path.exists(dst) or same_file):
             self._release_file_locks([src, dst])
             try:
-                shutil.move(src, dst)
+                _safe_rename_file(src, dst, allow_cross_device=True)
                 extra_done = []
                 for o_, n_ in (last.get('extra') or []):
                     if os.path.exists(o_) and (not os.path.exists(n_) or _same_file_path(o_, n_)):
@@ -14789,7 +14816,7 @@ class MediaTab(QWidget):
         if hasattr(self, 'stats_scroll') and self.stats_scroll:
             self.stats_scroll.updateGeometry()
             if prev_scroll > 0:
-                QTimer.singleShot(0, lambda: self.stats_scroll.verticalScrollBar().setValue(prev_scroll) if hasattr(self, 'stats_scroll') and self.stats_scroll else None)
+                _safe_single_shot(0, self, lambda: self.stats_scroll.verticalScrollBar().setValue(prev_scroll) if hasattr(self, 'stats_scroll') and self.stats_scroll else None)
 
     def _build_preview_pane(self):
         is_dark = getattr(self.window(), 'current_theme', 'dark') == 'dark' if self.window() else True

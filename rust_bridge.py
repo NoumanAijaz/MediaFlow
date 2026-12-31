@@ -21,26 +21,32 @@ _CHECKED_BINARY: bool = False
 
 
 def strip_extended_prefix(path: str) -> str:
-    """Strip Win32 extended-length prefixes (\\\\?\\ and \\\\?\\UNC\\)."""
+    r"""Strip Win32 extended-length prefixes (\\?\ and \\?\UNC\)."""
     if not path:
         return ""
-    p = path.replace("/", "\\")
-    if p.upper().startswith("\\\\?\\UNC\\"):
-        return "\\\\" + p[8:]
-    elif p.startswith("\\\\?\\"):
-        return p[4:]
+    normalized = path.replace("/", "\\")
+    upper = normalized.upper()
+    if upper.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + normalized[8:]
+    if normalized.startswith("\\\\?\\"):
+        # Preserve original separators after the 4-char prefix (keeps POSIX paths intact).
+        return path[4:]
     return path
 
 
 def normalize_ipc_path(path: str) -> str:
-    """Standardize IPC path representation across Python and Rust.
+    r"""Standardize IPC path representation across Python and Rust.
 
-    Resolves absolute path, removes Win32 extended-length prefixes (\\\\?\\ and \\\\?\\UNC\\),
+    Resolves absolute path, removes Win32 extended-length prefixes (\\?\ and \\?\UNC\),
     normalizes separators, and applies OS case normalization.
     """
     if not path:
         return ""
     clean = strip_extended_prefix(path)
+    # On non-Windows hosts, keep Windows UNC paths (\\server\share\...) intact
+    # instead of prepending the POSIX current working directory.
+    if sys.platform != "win32" and clean.startswith("\\\\"):
+        return os.path.normcase(clean)
     return os.path.normcase(os.path.abspath(clean))
 
 

@@ -412,8 +412,12 @@ class SmtcBridge(QObject):
             dur = 0
 
         if entry.media_type == TYPE_VIDEO:
-            base = os.path.splitext(os.path.basename(filepath))[0] if filepath else "Video"
-            folder = os.path.basename(os.path.dirname(filepath)) if filepath else ""
+            if filepath:
+                norm_fp = filepath.replace("\\", "/")
+                base = os.path.splitext(os.path.basename(norm_fp))[0] or "Video"
+                folder = os.path.basename(os.path.dirname(norm_fp))
+            else:
+                base, folder = "Video", ""
             return base, "", "", folder or "MediaFlow", dur if dur > 0 else 0
 
         # Audio: reuse MediaFlow's metadata helpers without re-executing __main__.
