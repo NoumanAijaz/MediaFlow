@@ -336,3 +336,181 @@ def test_build_supports_onedir_and_onefile_flags(tmp_path, monkeypatch):
     build.main([])
     assert "--onefile" in seen_cmds[-1]
     assert "--onedir" not in seen_cmds[-1]
+
+
+# ─── Flagship Upgrade Regression Tests ────────────────────────────────────────
+
+
+def test_studio_theme_flagship_selectors_present():
+    """studio_theme stylesheet defines Command Palette, Image HUD, and Video Speed selectors."""
+    import studio_theme
+
+    for is_dark in (True, False):
+        qss = studio_theme.stylesheet(studio_theme.colors(is_dark, "blue"), "Segoe UI")
+        for selector in (
+            "#headerCmdBtn",
+            "#commandPalette",
+            "#commandPaletteInput",
+            "#commandPaletteList",
+            "#viewerHudBar",
+            "#viewerHudMeta",
+            "#speedPillBtn",
+        ):
+            assert selector in qss, f"Missing {selector} in stylesheet (dark={is_dark})"
+
+
+def test_preview_changes_status_meta_uses_theme_tokens():
+    """PreviewChangesDialog.STATUS_META maps statuses to studio_theme token keys."""
+    import mediaflow as mf
+    import studio_theme
+
+    tokens = studio_theme.colors(True, "blue")
+    for status, (label, token_key) in mf.PreviewChangesDialog.STATUS_META.items():
+        assert label
+        assert token_key in tokens, f"STATUS_META[{status!r}] token {token_key!r} not in theme tokens"
+
+
+def test_native_image_player_folder_browse_zoom_hud_and_cleanup(qtbot, tmp_path):
+    """NativeImagePlayerWindow supports folder browsing, live zoom % HUD, fullscreen toggle, and cleanup."""
+    from PyQt6.QtGui import QImage, QColor
+    import mediaflow as mf
+
+    imgs = []
+    for name, color in (("01_red.png", QColor(220, 40, 40)), ("02_green.png", QColor(40, 200, 60))):
+        p = tmp_path / name
+        qimg = QImage(32, 24, QImage.Format.Format_RGB32)
+        qimg.fill(color)
+        assert qimg.save(str(p))
+        imgs.append(str(p))
+
+    viewer = mf.NativeImagePlayerWindow(imgs[0], image_pool=imgs)
+    qtbot.addWidget(viewer)
+    assert viewer.filepath == imgs[0]
+    assert "1 / 2" in viewer.meta_label.text()
+
+    # Next / Prev navigation
+    viewer.show_next_image()
+    assert viewer.filepath == imgs[1]
+    assert "2 / 2" in viewer.meta_label.text()
+
+    viewer.show_previous_image()
+    assert viewer.filepath == imgs[0]
+
+    # Live zoom % HUD update
+    viewer.display.zoom_in()
+    assert viewer.btn_zoom_reset.text().endswith("%")
+    assert viewer.btn_zoom_reset.text() != "100%"
+    viewer.display.reset_zoom()
+    assert viewer.btn_zoom_reset.text() == "100%"
+
+    # Fullscreen toggle
+    viewer.toggle_fullscreen()
+    assert viewer.isFullScreen()
+    viewer.toggle_fullscreen()
+    assert not viewer.isFullScreen()
+
+    # Cleanup removes viewer from parent_window._native_players if registered
+    class _DummyParent:
+        _native_players = []
+    dummy = _DummyParent()
+    dummy._native_players.append(viewer)
+    viewer.parent_window = dummy
+    viewer.close()
+    assert viewer not in dummy._native_players
+
+
+def test_native_video_player_speed_framestep_snapshot_and_osd(qtbot, tmp_path):
+    """NativeVideoPlayerWindow supports playback speed control, frame-step, snapshot PNG, and OSD."""
+    import os
+    import mediaflow as mf
+
+    vid = tmp_path / "demo_clip.mp4"
+    vid.write_bytes(b"")
+
+    player_win = mf.NativeVideoPlayerWindow(str(vid))
+    qtbot.addWidget(player_win)
+
+    # Speed controls
+    player_win.set_playback_speed(1.5)
+    assert player_win._playback_rates[player_win._playback_rate_idx] == 1.5
+    assert player_win.btn_speed.text() == "1.5x"
+    assert "1.5x" in player_win._osd_label.text()
+
+    player_win.adjust_playback_speed(1)
+    assert player_win._playback_rates[player_win._playback_rate_idx] == 2.0
+    assert player_win.btn_speed.text() == "2x"
+
+    player_win.cycle_playback_speed()
+    assert player_win._playback_rates[player_win._playback_rate_idx] == 0.5
+
+    # Frame stepping moves position by +/-33ms and pauses
+    player_win.player.setPosition(1000)
+    player_win.step_frame(1)
+    assert "Frame +1" in player_win._osd_label.text()
+    player_win.step_frame(-1)
+    assert "Frame -1" in player_win._osd_label.text()
+
+    # Instant snapshot saves a PNG file (via widget grab fallback for dummy file)
+    snap_dir = tmp_path / "snaps"
+    snap_path = player_win.save_snapshot(output_dir=str(snap_dir))
+    assert snap_path is not None
+    assert os.path.exists(snap_path)
+    assert snap_path.endswith(".png")
+    assert "Snapshot saved" in player_win._osd_label.text()
+    player_win.close()
+
+
+def test_command_palette_fuzzy_filter_actions_tabs_and_file_jump(qtbot, tmp_path, monkeypatch):
+    """CommandPaletteDialog filters fuzzily, switches tabs, toggles theme, and jumps to loaded files."""
+    import mediaflow as mf
+
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+
+    # Populate a loaded video file into video_tab
+    sample_vid = str(tmp_path / "sunset_timelapse.mp4")
+    mi = mf.MediaInfo(
+        sample_vid,
+        media_type="video",
+        cached_data={"is_valid": True, "size_bytes": 1024, "mtime": 1700000000.0},
+    )
+    from PyQt6.QtWidgets import QTableWidgetItem
+    from PyQt6.QtCore import Qt
+    win.video_tab.media_infos = [mi]
+    win.video_tab.table.setRowCount(1)
+    name_item = QTableWidgetItem(mi.filename)
+    name_item.setData(Qt.ItemDataRole.UserRole, sample_vid)
+    win.video_tab.table.setItem(0, 1, name_item)
+
+    # 1. Switch to Images tab via palette
+    dlg = mf.CommandPaletteDialog(win)
+    qtbot.addWidget(dlg)
+    dlg.search_input.setText("Go to Images")
+    assert dlg.results_list.count() >= 1
+    dlg.execute_selected()
+    dlg.run_pending()
+    assert win.stacked_widget.currentIndex() == 1
+
+    # 2. Jump directly to loaded video file across tabs
+    dlg2 = mf.CommandPaletteDialog(win)
+    qtbot.addWidget(dlg2)
+    dlg2.search_input.setText("sunset_timelapse")
+    assert dlg2.results_list.count() >= 1
+    dlg2.execute_selected()
+    dlg2.run_pending()
+    assert win.stacked_widget.currentIndex() == 0
+    assert win.video_tab.table.currentRow() == 0
+
+    # 3. Toggle theme via palette
+    initial_theme = win.current_theme
+    dlg3 = mf.CommandPaletteDialog(win)
+    qtbot.addWidget(dlg3)
+    dlg3.search_input.setText("Toggle Light / Dark")
+    assert dlg3.results_list.count() >= 1
+    dlg3.execute_selected()
+    dlg3.run_pending()
+    assert win.current_theme != initial_theme
+
+    win.close()
