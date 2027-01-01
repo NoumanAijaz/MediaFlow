@@ -15,11 +15,6 @@ import smtc_bridge as sb
 import studio_theme
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 def test_safe_rename_file_case_only_rollback(monkeypatch, tmp_path):
     """_safe_rename_file must roll back temp file when step 2 fails on case-only rename."""
     src = tmp_path / "clip.mp4"
@@ -672,3 +667,141 @@ def test_move_sidecars_uses_safe_rename_for_case_only(qtbot, tmp_path, monkeypat
     assert len(moved) == 1
     assert len(calls) == 1
     assert calls[0][2].get("allow_cross_device") is True
+
+
+# ─── UI Polish: Sidebar Audio Player, Per-Type Naming, Special Folders Submenu ─
+
+
+def test_sidebar_audio_player_persists_across_tab_switches(qtbot, monkeypatch):
+    """AudioPlayerBar is mounted in the left sidebar and stays visible when switching tabs."""
+    import mediaflow as mf
+
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+
+    bar = win.sidebar_audio_player
+    assert bar is not None
+    assert bar is win.audio_tab.audio_player_bar
+    assert bar._sidebar_mode is True
+    assert bar.parentWidget() is win._sidebar
+    assert bar.btn_rw10.isHidden() and bar.btn_ff10.isHidden()
+
+    for page_idx in (2, 0, 1, 3):  # Audio -> Videos -> Images -> PDFs
+        win._switch_page(page_idx)
+        assert not bar.isHidden()
+        assert not bar.btn_play.isHidden()
+        assert not bar.btn_prev.isHidden()
+        assert not bar.btn_next.isHidden()
+        assert bar.sizeHint().width() <= win._sidebar.width()
+
+    win.close()
+
+
+def test_per_file_type_naming_schemes_and_tab_sync(qtbot, tmp_path, monkeypatch):
+    """Each media type keeps its own naming scheme and syncs with the Settings editor on tab switch."""
+    import mediaflow as mf
+
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+
+    win._apply_naming_config(["name", "resolution"], list(mf.DEFAULT_NAMING_FIELDS_ORDERED), "_", True, media_type="video")
+    win._apply_naming_config(["name", "duration"], list(mf.DEFAULT_NAMING_FIELDS_ORDERED), " - ", True, media_type="audio")
+    win._apply_naming_config(["name", "rating"], list(mf.DEFAULT_NAMING_FIELDS_ORDERED), ".", False, media_type="pdf")
+
+    v_info = mf.MediaInfo(str(tmp_path / "a.mp4"), media_type="video", cached_data={
+        "is_valid": True, "duration_compact": "02m10s", "resolution_tag": "4K", "size_bytes": 100
+    })
+    a_info = mf.MediaInfo(str(tmp_path / "b.mp3"), media_type="audio", cached_data={
+        "is_valid": True, "duration_compact": "03m45s", "resolution_tag": "-", "size_bytes": 100
+    })
+    p_info = mf.MediaInfo(str(tmp_path / "c.pdf"), media_type="pdf", cached_data={
+        "is_valid": True, "duration_compact": "-", "resolution_tag": "-", "size_bytes": 100
+    })
+
+    assert win.video_tab._get_templated_name("Clip", "9", v_info) == "Clip_4K"
+    assert win.audio_tab._get_templated_name("Song", "9", a_info) == "Song - 03m45s"
+    assert win.pdf_tab._get_templated_name("Doc", "8", p_info) == "Doc.8"
+    assert win.pdf_tab._get_effective_naming_config(p_info)["keep_extension"] is False
+    assert win.video_tab._get_effective_naming_config(v_info)["keep_extension"] is True
+
+    # Switching tabs syncs the Settings Naming Template editor to that tab's scheme
+    win._switch_page(2)  # Audio
+    assert win._naming_editor_type == "audio"
+    assert win.naming_type_combo.currentData() == "audio"
+    assert win.separator_input.text() == " - "
+
+    win._switch_page(0)  # Videos
+    assert win._naming_editor_type == "video"
+    assert win.naming_type_combo.currentData() == "video"
+    assert win.separator_input.text() == "_"
+
+    win.close()
+
+
+def test_context_menu_special_folder_submenu_and_direct_membership(qtbot, tmp_path, monkeypatch):
+    """Right-clicking any file exposes 'Add to Special Folder' submenu and directly adds/removes files without tags."""
+    from PyQt6.QtWidgets import QMenu
+    from PyQt6.QtCore import QPoint
+    import mediaflow as mf
+
+    monkeypatch.setattr(mf.MediaFlowWindow, "_load_state", lambda self: None)
+    monkeypatch.setattr(mf.MediaFlowWindow, "_save_state", lambda self: None)
+    win = mf.MediaFlowWindow(defer_heavy_load=True)
+    qtbot.addWidget(win)
+
+    # Create a custom manual special folder beforehand
+    win.ensure_special_folder("Weekend Mix", media_type="all", query="", switch_to=False)
+
+    # Populate a PDF file in pdf_tab (works across video/audio/image/pdf)
+    pdf_file = tmp_path / "manual.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4")
+    pdf_info = mf.MediaInfo(str(pdf_file), media_type="pdf", cached_data={"is_valid": True, "size_bytes": 8})
+    win.pdf_tab._on_file_found(pdf_info)
+
+    captured = {}
+
+    def fake_exec(menu_self, _pos):
+        submenus = {a.text(): a.menu() for a in menu_self.actions() if a.menu() is not None}
+        captured["submenus"] = submenus
+        sf_menu = submenus.get("Add to Special Folder")
+        if sf_menu is not None:
+            captured["sf_actions"] = [a.text() for a in sf_menu.actions() if not a.isSeparator()]
+            # Trigger "Favorites" directly
+            for a in sf_menu.actions():
+                if a.text() == "Favorites":
+                    a.trigger()
+                    break
+        return None
+
+    monkeypatch.setattr(QMenu, "exec", fake_exec)
+    win.pdf_tab._show_context_menu_at_pos(0, QPoint(0, 0))
+
+    assert "Add to Special Folder" in captured["submenus"]
+    assert "Favorites" in captured["sf_actions"]
+    assert "Weekend Mix" in captured["sf_actions"]
+    assert "New Special Folder…" in captured["sf_actions"]
+
+    # File is now directly in Favorites without needing any tag
+    assert win.is_file_in_special_folder("Favorites", str(pdf_file))
+    win.switch_to_smart_folder("Favorites")
+    fav_tab = win.smart_folder_tabs["Favorites"]
+    assert fav_tab.table.rowCount() == 1
+    assert fav_tab._get_row_info(0).filepath == pdf_info.filepath
+
+    # Renaming the file keeps its Special Folder membership intact
+    renamed = str(tmp_path / "manual_v2.pdf")
+    win.update_special_folder_filepath(str(pdf_file), renamed)
+    assert win.is_file_in_special_folder("Favorites", renamed)
+    assert not win.is_file_in_special_folder("Favorites", str(pdf_file))
+
+    # Toggling again removes it
+    added, cnt = win.toggle_files_in_special_folder("Favorites", [renamed])
+    assert added is False and cnt == 1
+    assert not win.is_file_in_special_folder("Favorites", renamed)
+
+    win.close()

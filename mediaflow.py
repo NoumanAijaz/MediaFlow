@@ -69,6 +69,19 @@ FIELD_MAP = {"Name": "name", "Duration": "duration", "Resolution": "resolution",
              "Date Taken": "date_taken", "Year-Month": "ym"}  # date fields: EXIF for photos, mtime fallback
 DEFAULT_NAMING_FIELDS = ["name", "duration", "resolution", "rating", "tags"]
 DEFAULT_NAMING_FIELDS_ORDERED = ["Name", "Duration", "Resolution", "Rating", "Tags", "Date Taken", "Year-Month"]
+NAMING_MEDIA_TYPES = ("video", "image", "audio", "pdf")
+NAMING_MEDIA_TYPE_LABELS = {
+    "video": "Videos",
+    "image": "Images",
+    "audio": "Audio",
+    "pdf": "PDFs",
+}
+DEFAULT_NAMING_CONFIGS = {
+    "video": {"fields": ["name", "duration", "resolution", "rating", "tags"], "all_ordered": list(DEFAULT_NAMING_FIELDS_ORDERED), "separator": " ", "keep_extension": True},
+    "image": {"fields": ["name", "resolution", "rating", "tags"], "all_ordered": list(DEFAULT_NAMING_FIELDS_ORDERED), "separator": " ", "keep_extension": True},
+    "audio": {"fields": ["name", "duration", "rating", "tags"], "all_ordered": list(DEFAULT_NAMING_FIELDS_ORDERED), "separator": " ", "keep_extension": True},
+    "pdf":   {"fields": ["name", "rating", "tags"], "all_ordered": list(DEFAULT_NAMING_FIELDS_ORDERED), "separator": " ", "keep_extension": True},
+}
 
 # Lock to serialize OpenCV calls (FFmpeg backend is not guaranteed thread-safe)
 _CV_LOCK = threading.Lock()
@@ -4537,18 +4550,17 @@ class CreateSmartFolderDialog(QDialog):
         self.type_combo.setCurrentIndex(type_map.get(media_type, 0))
         self.query_input = QLineEdit()
         self.query_input.setText(query)
-        self.query_input.setPlaceholderText("e.g. rating:9,10 or rating:>=9")
+        self.query_input.setPlaceholderText("Optional — leave blank for manual folder, or e.g. rating:>=9")
         form_layout.addRow("Folder Name:", self.name_input)
         form_layout.addRow("Media Type:", self.type_combo)
-        form_layout.addRow("Search Query:", self.query_input)
+        form_layout.addRow("Auto Query:", self.query_input)
         layout.addWidget(form_group)
         help_label = QLabel(
-            "<b>Advanced Query Syntax:</b><br/>"
-            "• <code>rating:9,10</code> - Matches ratings 9 or 10<br/>"
-            "• <code>rating:>=9</code> - Matches ratings 9 and 10<br/>"
-            "• <code>artist:John</code> - Matches artist 'John'<br/>"
-            "• <code>resolution:4K</code> - Matches 4K resolution<br/>"
-            "• <code>type:video</code> - Filters only videos"
+            "<b>Manual or Smart Folder:</b><br/>"
+            "Leave <i>Auto Query</i> blank to create a manual Special Folder (add files via right-click → Add to Special Folder), "
+            "or enter a query to auto-match files:<br/>"
+            "• <code>rating:9,10</code> or <code>rating:>=9</code><br/>"
+            "• <code>artist:John</code> · <code>resolution:4K</code> · <code>type:video</code>"
         )
         help_label.setWordWrap(True)
         layout.addWidget(help_label)
@@ -4559,9 +4571,7 @@ class CreateSmartFolderDialog(QDialog):
         layout.addWidget(buttons)
     def _validate_and_accept(self):
         if not self.name_input.text().strip():
-            QMessageBox.warning(self, "Invalid Name", "Please enter a name for the Smart Folder."); return
-        if not self.query_input.text().strip():
-            QMessageBox.warning(self, "Invalid Query", "Please enter a search query."); return
+            QMessageBox.warning(self, "Invalid Name", "Please enter a name for the Special Folder."); return
         self.accept()
     def get_values(self) -> tuple[str, str, str]:
         type_idx = self.type_combo.currentIndex()
@@ -6428,6 +6438,7 @@ class AudioPlayerBar(QFrame):
         self.current_filepath = ""
         self.shuffle_mode = False
         self.repeat_mode = "off"
+        self._sidebar_mode = False
 
         main_win = self.media_tab.window()
         self.is_dark = getattr(main_win, 'current_theme', 'dark') == 'dark' if main_win else True
@@ -6641,6 +6652,146 @@ class AudioPlayerBar(QFrame):
         right_layout.addWidget(self.btn_popout)
 
         bar_layout.addWidget(right_widget)
+        self._bar_left_widget = left_widget
+        self._bar_center_widget = center_widget
+        self._bar_right_widget = right_widget
+
+    def set_sidebar_mode(self, enabled: bool):
+        """Switch AudioPlayerBar into a sleek vertical Now Playing card for the left sidebar."""
+        enabled = bool(enabled)
+        if self._sidebar_mode == enabled:
+            return
+        self._sidebar_mode = enabled
+        self.setProperty("sidebar", "true" if enabled else "false")
+        if not enabled:
+            return
+
+        # Re-parent existing controls cleanly into a compact vertical sidebar layout
+        old_layout = self.layout()
+        if old_layout is not None:
+            while old_layout.count():
+                item = old_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.setParent(None)
+            QWidget().setLayout(old_layout)
+
+        card_layout = QVBoxLayout(self)
+        card_layout.setContentsMargins(10, 10, 10, 10)
+        card_layout.setSpacing(6)
+
+        # Row 1: Album art + elided title/subtitle + pop-out button
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
+
+        self.art_label.setParent(self)
+        self.art_label.setFixedSize(40, 40)
+        self.art_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.art_label.setToolTip("Now Playing")
+        if not self.current_filepath:
+            self.art_label.setPixmap(_create_fallback_art_pixmap(40, 40, radius=6))
+        header_row.addWidget(self.art_label)
+
+        meta_col = QVBoxLayout()
+        meta_col.setContentsMargins(0, 0, 0, 0)
+        meta_col.setSpacing(1)
+        self.title_lbl.setParent(self)
+        self.title_lbl.setObjectName("sidebarAudioTitle")
+        self.title_lbl.setMaximumWidth(120)
+        self.title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.subtitle_lbl.setParent(self)
+        self.subtitle_lbl.setObjectName("sidebarAudioSubtitle")
+        self.subtitle_lbl.setMaximumWidth(120)
+        self.subtitle_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        meta_col.addWidget(self.title_lbl)
+        meta_col.addWidget(self.subtitle_lbl)
+        header_row.addLayout(meta_col, 1)
+
+        self.btn_popout.setParent(self)
+        self.btn_popout.setFixedSize(22, 22)
+        self.btn_popout.setIconSize(QSize(13, 13))
+        header_row.addWidget(self.btn_popout, 0, Qt.AlignmentFlag.AlignTop)
+        card_layout.addLayout(header_row)
+
+        # Row 2: Seek slider + compact elapsed / total timestamps
+        self.slider.setParent(self)
+        self.slider.setFixedHeight(16)
+        card_layout.addWidget(self.slider)
+
+        time_row = QHBoxLayout()
+        time_row.setContentsMargins(0, 0, 0, 0)
+        time_row.setSpacing(4)
+        self.lbl_elapsed.setParent(self)
+        self.lbl_elapsed.setObjectName("sidebarAudioTime")
+        self.lbl_total.setParent(self)
+        self.lbl_total.setObjectName("sidebarAudioTime")
+        time_row.addWidget(self.lbl_elapsed)
+        time_row.addStretch()
+        time_row.addWidget(self.lbl_total)
+        card_layout.addLayout(time_row)
+
+        # Row 3: Transport buttons (Shuffle, Prev, Play/Pause, Next, Repeat)
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setContentsMargins(0, 2, 0, 2)
+        ctrl_row.setSpacing(4)
+        ctrl_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.btn_shuffle.setParent(self)
+        self.btn_shuffle.setFixedSize(24, 24)
+        self.btn_shuffle.setIconSize(QSize(13, 13))
+
+        self.btn_prev.setParent(self)
+        self.btn_prev.setFixedSize(26, 26)
+        self.btn_prev.setIconSize(QSize(14, 14))
+
+        self.btn_play.setParent(self)
+        self.btn_play.setFixedSize(32, 32)
+        self.btn_play.setIconSize(QSize(16, 16))
+
+        self.btn_next.setParent(self)
+        self.btn_next.setFixedSize(26, 26)
+        self.btn_next.setIconSize(QSize(14, 14))
+
+        self.btn_repeat.setParent(self)
+        self.btn_repeat.setFixedSize(24, 24)
+        self.btn_repeat.setIconSize(QSize(13, 13))
+
+        # Keep -10s / +10s hidden in sidebar mode to preserve clean card width
+        self.btn_rw10.setParent(self)
+        self.btn_rw10.hide()
+        self.btn_ff10.setParent(self)
+        self.btn_ff10.hide()
+
+        for b in (self.btn_shuffle, self.btn_prev, self.btn_play, self.btn_next, self.btn_repeat):
+            ctrl_row.addWidget(b)
+        card_layout.addLayout(ctrl_row)
+
+        # Row 4: Compact volume strip
+        vol_row = QHBoxLayout()
+        vol_row.setContentsMargins(0, 0, 0, 0)
+        vol_row.setSpacing(6)
+        self.btn_mute.setParent(self)
+        self.btn_mute.setFixedSize(22, 22)
+        self.btn_mute.setIconSize(QSize(13, 13))
+        self.vol_slider.setParent(self)
+        self.vol_slider.setMinimumWidth(50)
+        self.vol_slider.setMaximumWidth(16777215)
+        self.lbl_volume.setParent(self)
+        self.lbl_volume.setObjectName("sidebarAudioTime")
+        self.lbl_volume.setFixedWidth(28)
+        self.lbl_volume.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        vol_row.addWidget(self.btn_mute)
+        vol_row.addWidget(self.vol_slider, 1)
+        vol_row.addWidget(self.lbl_volume)
+        card_layout.addLayout(vol_row)
+
+        for orphan in (getattr(self, '_bar_left_widget', None), getattr(self, '_bar_center_widget', None), getattr(self, '_bar_right_widget', None)):
+            if orphan is not None:
+                orphan.deleteLater()
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.update_theme(self.is_dark)
 
     @property
     def current_row(self):
@@ -6667,11 +6818,12 @@ class AudioPlayerBar(QFrame):
         self.subtitle_lbl.setText(f"{meta['artist']} • {meta['album']}")
         self.subtitle_lbl.setToolTip(f"{meta['artist']} • {meta['album']}")
 
+        art_sz = 40 if getattr(self, '_sidebar_mode', False) else 48
         art = _extract_album_art(self.current_filepath)
         if art is None:
-            art = _create_fallback_art_pixmap(48, 48, radius=6)
+            art = _create_fallback_art_pixmap(art_sz, art_sz, radius=6)
         else:
-            art = _rounded_pixmap(art, 48, 48, radius=6)
+            art = _rounded_pixmap(art, art_sz, art_sz, radius=6)
         self.art_label.setPixmap(art)
 
         self.player.setSource(QUrl.fromLocalFile(self.current_filepath))
@@ -6682,6 +6834,33 @@ class AudioPlayerBar(QFrame):
             self.media_tab.table.selectRow(row)
         except Exception:
             pass
+
+    def play_file(self, filepath: str):
+        """Play an arbitrary audio file (e.g. clicked inside a Special Folder)."""
+        abs_fp = os.path.abspath(filepath)
+        if self.media_tab is not None and hasattr(self.media_tab, 'table'):
+            for r in range(self.media_tab.table.rowCount()):
+                info = self.media_tab._get_row_info(r)
+                if info is not None and _same_file_path(info.filepath, abs_fp):
+                    self.play_row(r)
+                    return
+        main_win = self.media_tab.window() if self.media_tab is not None else self.window()
+        if not self.current_filepath and main_win is not None and getattr(main_win, 'global_mute', False):
+            _sync_global_mute(self.audio_output, main_win)
+        self.current_row = -1
+        self.current_filepath = abs_fp
+        meta = _load_track_metadata(abs_fp)
+        self.title_lbl.setText(meta['title'])
+        self.title_lbl.setToolTip(f"{meta['title']} — {meta['artist']}")
+        self.subtitle_lbl.setText(f"{meta['artist']} • {meta['album']}")
+        self.subtitle_lbl.setToolTip(f"{meta['artist']} • {meta['album']}")
+        art_sz = 40 if getattr(self, '_sidebar_mode', False) else 48
+        art = _extract_album_art(abs_fp)
+        art = _create_fallback_art_pixmap(art_sz, art_sz, radius=6) if art is None else _rounded_pixmap(art, art_sz, art_sz, radius=6)
+        self.art_label.setPixmap(art)
+        self.player.setSource(QUrl.fromLocalFile(abs_fp))
+        self.player.play()
+        self._update_play_button_text()
 
     def play_pause(self):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -6824,7 +7003,11 @@ class AudioPlayerBar(QFrame):
 
     def _update_play_button_text(self):
         playing = self._player is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark, self.palette().highlightedText().color().name()))
+        if getattr(self, '_sidebar_mode', False):
+            icon_color = studio_theme.colors(self.is_dark)["on_action"]
+        else:
+            icon_color = self.palette().highlightedText().color().name()
+        self.btn_play.setIcon(get_vector_icon('pause' if playing else 'play', self.is_dark, icon_color))
 
     def _position_changed(self, position):
         if not self.slider.isSliderDown():
@@ -6887,7 +7070,8 @@ class AudioPlayerBar(QFrame):
         self.current_filepath = ""
         self.title_lbl.setText("No track playing")
         self.subtitle_lbl.setText("Click a track to play")
-        self.art_label.setPixmap(_create_fallback_art_pixmap(48, 48, radius=6))
+        art_sz = 40 if getattr(self, "_sidebar_mode", False) else 48
+        self.art_label.setPixmap(_create_fallback_art_pixmap(art_sz, art_sz, radius=6))
         self.lbl_elapsed.setText("00:00")
         self.lbl_total.setText("00:00")
         self.slider.setValue(0)
@@ -6904,8 +7088,18 @@ class AudioPlayerBar(QFrame):
         self._update_play_button_text()
         self._update_button_visuals()
 
-        self.setStyleSheet(_TRANSPORT_STYLE)
-        self.subtitle_lbl.setStyleSheet("font-size: 11px; color: palette(text);")
+        if getattr(self, '_sidebar_mode', False):
+            self.setStyleSheet("")
+            self.title_lbl.setStyleSheet("")
+            self.subtitle_lbl.setStyleSheet("")
+            self.lbl_elapsed.setStyleSheet("")
+            self.lbl_total.setStyleSheet("")
+            self.lbl_volume.setStyleSheet("")
+            self.style().unpolish(self)
+            self.style().polish(self)
+        else:
+            self.setStyleSheet(_TRANSPORT_STYLE)
+            self.subtitle_lbl.setStyleSheet("font-size: 11px; color: palette(text);")
 
 
 class NativeVideoPlayerWindow(QMainWindow):
@@ -8786,11 +8980,20 @@ class SkeletonThumbLabel(QLabel):
 
     @classmethod
     def _ensure_shimmer_timer(cls):
-        if cls._shimmer_timer is None:
-            cls._shimmer_timer = QTimer()
-            cls._shimmer_timer.setInterval(50)
-            cls._shimmer_timer.timeout.connect(cls._advance_all)
-        return cls._shimmer_timer
+        timer = cls._shimmer_timer
+        if timer is not None:
+            try:
+                # Guard against a stale wrapper if the Qt app was recreated in tests
+                _ = timer.isActive()
+            except RuntimeError:
+                timer = None
+                cls._shimmer_timer = None
+        if timer is None:
+            timer = QTimer()
+            timer.setInterval(50)
+            timer.timeout.connect(cls._advance_all)
+            cls._shimmer_timer = timer
+        return timer
 
     @classmethod
     def _advance_all(cls):
@@ -9324,7 +9527,8 @@ class RenamePresetManagerDialog(QDialog):
         self.btn_overwrite = QPushButton("Overwrite Selected")
         self.btn_overwrite.setIcon(get_vector_icon('presets', is_dark))
         self.btn_overwrite.clicked.connect(self._overwrite)
-        self.btn_apply = QPushButton("Apply to Naming Editor")
+        _active_lbl = NAMING_MEDIA_TYPE_LABELS.get(getattr(main_win, '_naming_editor_type', 'video'), 'Current Tab') if main_win else 'Naming Editor'
+        self.btn_apply = QPushButton(f"Apply to {_active_lbl}")
         self.btn_apply.setObjectName("btnSelectFolder")
         self.btn_apply.setIcon(get_vector_icon('check', is_dark))
         self.btn_apply.clicked.connect(self._apply)
@@ -10624,11 +10828,12 @@ class MediaTab(QWidget):
     NUM_COLS       = 12
     HEADERS = ["Preview", "Status", "File Name", "Size", "Resolution", "Duration", "Name", "Rating", "Tags", "New Name Preview", "Modified", "Created"]
 
-    def __init__(self, media_type: str, smart_query: str = "", is_smart_folder: bool = False):
+    def __init__(self, media_type: str, smart_query: str = "", is_smart_folder: bool = False, smart_folder_name: str = ""):
         super().__init__()
         self.media_type = media_type
         self.smart_query = smart_query
         self.is_smart_folder = is_smart_folder
+        self.smart_folder_name = smart_folder_name
         self.directories: list[str] = []
         self.default_player: str = ""
         self.media_infos: list[MediaInfo] = []
@@ -11168,11 +11373,14 @@ class MediaTab(QWidget):
         bottom_layout.addWidget(self.file_actions)
         bottom_layout.addLayout(bottom_row1)
         root_layout.addLayout(bottom_layout)
-        if self.media_type == 'audio':
+        if self.media_type == 'audio' and not self.is_smart_folder:
             self.audio_player_bar = AudioPlayerBar(self)
             self.table.clicked.connect(self._on_audio_item_clicked)
             self.grid_view.clicked.connect(self._on_audio_item_clicked)
             root_layout.addWidget(self.audio_player_bar)
+        elif self.is_smart_folder and self.media_type in ('audio', 'all'):
+            self.table.clicked.connect(self._on_audio_item_clicked)
+            self.grid_view.clicked.connect(self._on_audio_item_clicked)
 
     def _make_stat_card(self, value: str, label: str) -> QFrame:
         card = QFrame()
@@ -12036,8 +12244,6 @@ class MediaTab(QWidget):
         row as ready / conflict / unchanged / incomplete for the diff view.
         """
         results = []
-        main_win = self.window()
-        keep_ext = getattr(main_win, 'naming_keep_extension', True)
         # Mirrors _on_process_all: names claimed earlier in this batch must not
         # be handed out twice, so the preview matches the real outcome.
         claimed_targets = set()
@@ -12047,6 +12253,8 @@ class MediaTab(QWidget):
             info = self._get_row_info(row)
             if not info or not info.is_valid:
                 continue
+            cfg = self._get_effective_naming_config(info)
+            keep_ext = cfg['keep_extension']
             artist_widget = self.table.cellWidget(row, self.COL_ARTIST)
             rating_widget = self.table.cellWidget(row, self.COL_RATING)
             artist = artist_widget.text().strip() if artist_widget else (self.table.item(row, self.COL_ARTIST).text().strip() if self.table.item(row, self.COL_ARTIST) else "")
@@ -12054,7 +12262,7 @@ class MediaTab(QWidget):
             current_display = self.table.item(row, self.COL_FILENAME).text().strip() if self.table.item(row, self.COL_FILENAME) else ""
             if not self._is_naming_data_complete(artist, rating, info):
                 missing = []
-                fields = getattr(main_win, 'naming_fields', []) or []
+                fields = cfg['fields']
                 if "name" in fields and not artist:
                     missing.append("Name")
                 if "rating" in fields and (not rating or rating in ("-", "—")):
@@ -13022,13 +13230,26 @@ class MediaTab(QWidget):
         except OSError:
             pass
 
+    def _get_effective_naming_config(self, info=None) -> dict:
+        main_win = self.window()
+        mtype = (getattr(info, 'media_type', None) if self.media_type == 'all' else self.media_type) or 'video'
+        if main_win is not None and main_win is not self and hasattr(main_win, 'get_naming_config'):
+            return main_win.get_naming_config(mtype)
+        return {
+            'fields': list(getattr(main_win, 'naming_fields', DEFAULT_NAMING_FIELDS) if main_win else DEFAULT_NAMING_FIELDS),
+            'all_ordered': list(getattr(main_win, 'naming_all_fields_ordered', DEFAULT_NAMING_FIELDS_ORDERED) if main_win else DEFAULT_NAMING_FIELDS_ORDERED),
+            'separator': getattr(main_win, 'naming_separator', ' ') if main_win else ' ',
+            'keep_extension': bool(getattr(main_win, 'naming_keep_extension', True) if main_win else True),
+        }
+
     def _get_templated_name(self, artist: str, rating: str, info) -> str:
         main_win = self.window()
         if not main_win:
             return ""
-        fields_ordered = getattr(main_win, 'naming_all_fields_ordered', ["Name", "Duration", "Resolution", "Rating", "Tags"])
-        fields_checked = getattr(main_win, 'naming_fields', ["name", "duration", "resolution", "rating", "tags"])
-        separator = getattr(main_win, 'naming_separator', ' ')
+        cfg = self._get_effective_naming_config(info)
+        fields_ordered = cfg['all_ordered']
+        fields_checked = cfg['fields']
+        separator = cfg['separator']
         parts = []
         for f_name in fields_ordered:
             config_key = FIELD_MAP.get(f_name)
@@ -13099,7 +13320,7 @@ class MediaTab(QWidget):
         main_win = self.window()
         if not main_win:
             return False
-        fields_checked = getattr(main_win, 'naming_fields', ["name", "duration", "resolution", "rating", "tags"])
+        fields_checked = self._get_effective_naming_config(info)['fields']
         return self._is_naming_data_complete_for(fields_checked, artist, rating, info)
 
     def _is_naming_data_complete_for(self, fields_checked, artist: str, rating: str, info=None) -> bool:
@@ -13137,8 +13358,7 @@ class MediaTab(QWidget):
             preview_item = self.table.item(row, self.COL_PREVIEW)
             if not preview_item: return
             
-            main_win = self.window()
-            keep_ext = getattr(main_win, 'naming_keep_extension', True)
+            keep_ext = self._get_effective_naming_config(info)['keep_extension']
             
             is_complete = self._is_naming_data_complete(artist, rating_text, info)
             new_name = self._get_templated_name(artist, rating_text, info) if is_complete else ""
@@ -13554,12 +13774,27 @@ class MediaTab(QWidget):
         row = (index.row() if index.model() is self.table.model()
                else self._find_row_for_info(index.data(Qt.ItemDataRole.UserRole)))
         info = self._get_row_info(row) if row >= 0 else None
-        if info:
-            bar = self.audio_player_bar
-            if bar.current_row == row and bar.current_filepath == os.path.abspath(info.filepath):
+        if not info or info.media_type != 'audio':
+            return
+        bar = self.audio_player_bar
+        if bar is None:
+            main_win = self.window()
+            bar = getattr(main_win, 'sidebar_audio_player', None)
+            if bar is None and main_win is not None and hasattr(main_win, 'audio_tab'):
+                bar = getattr(main_win.audio_tab, 'audio_player_bar', None)
+        if bar is None:
+            return
+        abs_fp = os.path.abspath(info.filepath)
+        if self.audio_player_bar is bar:
+            if bar.current_row == row and bar.current_filepath == abs_fp:
                 bar.player.play()
             else:
                 bar.play_row(row)
+        else:
+            if bar.current_filepath == abs_fp:
+                bar.player.play()
+            else:
+                bar.play_file(abs_fp)
 
     def _on_cell_double_clicked(self, row: int, col: int):
         if col == self.COL_FILENAME: return
@@ -13710,6 +13945,67 @@ class MediaTab(QWidget):
             trim_action.triggered.connect(lambda checked=False, r=row: self._on_quick_trim(r))
             menu.addAction(trim_action)
 
+        # ─── Add to Special Folder / Favorites Submenu ───
+        main_win = self.window()
+        if main_win is not None and hasattr(main_win, 'toggle_files_in_special_folder'):
+            target_infos = []
+            if row in selected_rows and len(selected_rows) > 1:
+                for r_sel in sorted(selected_rows):
+                    ri = self._get_row_info(r_sel)
+                    if ri is not None and getattr(ri, 'filepath', None):
+                        target_infos.append(ri)
+            if not target_infos:
+                target_infos = [info]
+            target_paths = [os.path.abspath(i.filepath) for i in target_infos if getattr(i, 'filepath', None)]
+
+            fav_menu = menu.addMenu("Add to Special Folder")
+            fav_menu.setIcon(get_vector_icon('star', is_dark))
+            fav_name = getattr(main_win, 'FAVORITES_FOLDER_NAME', 'Favorites')
+            in_fav = bool(target_paths) and all(main_win.is_file_in_special_folder(fav_name, fp) for fp in target_paths)
+            fav_action = QAction("Favorites", self)
+            fav_action.setCheckable(True)
+            fav_action.setChecked(in_fav)
+            fav_action.setIcon(get_vector_icon('star', is_dark))
+            fav_action.triggered.connect(
+                lambda checked=False, fn=fav_name, ps=list(target_paths): self._toggle_special_folder_files(fn, ps)
+            )
+            fav_menu.addAction(fav_action)
+
+            other_folders = [
+                cfg for cfg in getattr(main_win, 'smart_folders_config', [])
+                if isinstance(cfg, dict) and cfg.get('name') and cfg.get('name', '').lower() != fav_name.lower()
+            ]
+            if other_folders:
+                fav_menu.addSeparator()
+                for cfg in other_folders:
+                    fname = cfg['name']
+                    in_sf = bool(target_paths) and all(main_win.is_file_in_special_folder(fname, fp) for fp in target_paths)
+                    sf_action = QAction(fname, self)
+                    sf_action.setCheckable(True)
+                    sf_action.setChecked(in_sf)
+                    sf_action.triggered.connect(
+                        lambda checked=False, fn=fname, ps=list(target_paths): self._toggle_special_folder_files(fn, ps)
+                    )
+                    fav_menu.addAction(sf_action)
+
+            fav_menu.addSeparator()
+            new_sf_action = QAction("New Special Folder…", self)
+            new_sf_action.setIcon(get_vector_icon('plus', is_dark))
+            new_sf_action.triggered.connect(
+                lambda checked=False, ps=list(target_paths): self._create_and_add_special_folder(ps)
+            )
+            fav_menu.addAction(new_sf_action)
+
+            if self.is_smart_folder and getattr(self, 'smart_folder_name', ''):
+                sf_cur = self.smart_folder_name
+                if any(main_win.is_file_in_special_folder(sf_cur, fp) for fp in target_paths):
+                    rem_sf = QAction(f"Remove from '{sf_cur}'", self)
+                    rem_sf.setIcon(get_vector_icon('clear', is_dark))
+                    rem_sf.triggered.connect(
+                        lambda checked=False, fn=sf_cur, ps=list(target_paths): self._remove_from_special_folder_files(fn, ps)
+                    )
+                    menu.addAction(rem_sf)
+
         # ─── Open With Submenu ───
         open_with_menu = menu.addMenu("Open with…")
         win_dialog_action = QAction("System open with...", self)
@@ -13809,6 +14105,45 @@ class MediaTab(QWidget):
             menu.exec(global_pos)
         finally:
             self._exit_modal()
+
+    def _toggle_special_folder_files(self, folder_name: str, filepaths: list[str]):
+        main_win = self.window()
+        if not main_win or not hasattr(main_win, 'toggle_files_in_special_folder') or not filepaths:
+            return
+        added, count = main_win.toggle_files_in_special_folder(folder_name, filepaths)
+        if hasattr(main_win, 'show_toast') and count > 0:
+            noun = os.path.basename(filepaths[0]) if count == 1 else f"{count} files"
+            verb = "Added" if added else "Removed"
+            prep = "to" if added else "from"
+            main_win.show_toast(f"{verb} {noun} {prep} '{folder_name}'", 'success' if added else 'info')
+
+    def _remove_from_special_folder_files(self, folder_name: str, filepaths: list[str]):
+        main_win = self.window()
+        if not main_win or not hasattr(main_win, 'remove_files_from_special_folder') or not filepaths:
+            return
+        count = main_win.remove_files_from_special_folder(folder_name, filepaths)
+        if hasattr(main_win, 'show_toast') and count > 0:
+            noun = os.path.basename(filepaths[0]) if count == 1 else f"{count} files"
+            main_win.show_toast(f"Removed {noun} from '{folder_name}'", 'info')
+
+    def _create_and_add_special_folder(self, filepaths: list[str]):
+        main_win = self.window()
+        if not main_win or not hasattr(main_win, 'ensure_special_folder'):
+            return
+        name, ok = QInputDialog.getText(self, "New Special Folder", "Special folder name:")
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            return
+        if name.lower() in getattr(main_win, 'BUILTIN_PAGE_TITLES', ()):
+            QMessageBox.warning(self, "Reserved Name", f"'{name}' is a built-in page. Please choose another name.")
+            return
+        main_win.ensure_special_folder(name, media_type="all", query="", switch_to=False)
+        count = main_win.add_files_to_special_folder(name, filepaths)
+        if hasattr(main_win, 'show_toast'):
+            noun = os.path.basename(filepaths[0]) if count == 1 else f"{count} files"
+            main_win.show_toast(f"Created '{name}' and added {noun}", 'success')
             menu.deleteLater()
 
     def _export_list_csv(self):
@@ -14321,6 +14656,9 @@ class MediaTab(QWidget):
         try:
             info.filepath = dst
             info.filename = os.path.basename(dst)
+            _mw = self.window()
+            if _mw is not None and hasattr(_mw, 'update_special_folder_filepath'):
+                _mw.update_special_folder_filepath(src, dst)
             info.extension = _renamed_extension(dst, info.extension)
             item.setToolTip(dst)
             self._updating_table = True
@@ -14361,13 +14699,12 @@ class MediaTab(QWidget):
 
     def _on_process_all(self):
         ready_rows = []
-        main_win = self.window()
-        keep_ext = getattr(main_win, 'naming_keep_extension', True)
         
         for row in range(self.table.rowCount()):
             if self.table.isRowHidden(row): continue
             info = self._get_row_info(row)
             if not info or not info.is_valid: continue
+            keep_ext = self._get_effective_naming_config(info)['keep_extension']
             artist_widget = self.table.cellWidget(row, self.COL_ARTIST)
             rating_widget = self.table.cellWidget(row, self.COL_RATING)
             artist = artist_widget.text().strip() if artist_widget else (self.table.item(row, self.COL_ARTIST).text().strip() if self.table.item(row, self.COL_ARTIST) else getattr(info, 'parsed_artist', ''))
@@ -14439,6 +14776,9 @@ class MediaTab(QWidget):
                         _safe_rename_file(src, dst)
                         info.filepath = dst
                         info.filename = os.path.basename(dst)
+                        _mw = self.window()
+                        if _mw is not None and hasattr(_mw, 'update_special_folder_filepath'):
+                            _mw.update_special_folder_filepath(src, dst)
                         # Renaming never changes the file type: keep the known
                         # extension unless the new name ends with exactly it
                         # ("Vol. 2" must not turn the extension into ". 2").
@@ -15974,12 +16314,11 @@ class MediaTab(QWidget):
 
         if hasattr(self, 'btn_process') and self.btn_process:
             ready_count = 0
-            main_win = self.window()
-            keep_ext = getattr(main_win, 'naming_keep_extension', True) if main_win else True
             for row in range(self.table.rowCount()):
                 if self.table.isRowHidden(row): continue
                 info = self._get_row_info(row)
                 if not info or not info.is_valid: continue
+                keep_ext = self._get_effective_naming_config(info)['keep_extension']
                 artist_widget = self.table.cellWidget(row, self.COL_ARTIST)
                 rating_widget = self.table.cellWidget(row, self.COL_RATING)
                 artist = artist_widget.text().strip() if artist_widget else (self.table.item(row, self.COL_ARTIST).text().strip() if self.table.item(row, self.COL_ARTIST) else getattr(info, 'parsed_artist', ''))
@@ -16511,12 +16850,16 @@ class MediaFlowWindow(QMainWindow):
         self.reduced_motion = False
         self.ffprobe_path = ""
         self.current_theme = "dark"
-        self.naming_separator = ' '
-        # Use module-level DEFAULT_NAMING_FIELDS constants for consistency
-        # with _load_state (was inconsistent: __init__ had no "Tags", _load_state did).
-        self.naming_fields = list(DEFAULT_NAMING_FIELDS)
-        self.naming_all_fields_ordered = list(DEFAULT_NAMING_FIELDS_ORDERED)
-        self.naming_keep_extension = True
+        self._naming_editor_type = "video"
+        self.naming_configs = {
+            mtype: {
+                "fields": list(cfg["fields"]),
+                "all_ordered": list(cfg["all_ordered"]),
+                "separator": cfg["separator"],
+                "keep_extension": bool(cfg["keep_extension"]),
+            }
+            for mtype, cfg in DEFAULT_NAMING_CONFIGS.items()
+        }
         self.open_with_apps = []
         # FEATURE (v2.5): rename presets + folder profiles
         self.rename_presets = {}
@@ -16539,6 +16882,57 @@ class MediaFlowWindow(QMainWindow):
         # to an OS-default position instead of the centered default.
         if not getattr(self, '_geometry_restored', False):
             self._center_on_screen()
+
+    def _normalize_naming_type(self, media_type: str | None) -> str:
+        if media_type in NAMING_MEDIA_TYPES:
+            return media_type
+        return getattr(self, '_naming_editor_type', 'video')
+
+    def get_naming_config(self, media_type: str | None = None) -> dict:
+        mtype = self._normalize_naming_type(media_type)
+        cfg = self.naming_configs.get(mtype)
+        if not isinstance(cfg, dict):
+            base = DEFAULT_NAMING_CONFIGS[mtype]
+            cfg = {
+                "fields": list(base["fields"]),
+                "all_ordered": list(base["all_ordered"]),
+                "separator": base["separator"],
+                "keep_extension": bool(base["keep_extension"]),
+            }
+            self.naming_configs[mtype] = cfg
+        return cfg
+
+    @property
+    def naming_fields(self) -> list[str]:
+        return self.get_naming_config()['fields']
+
+    @naming_fields.setter
+    def naming_fields(self, value):
+        self.get_naming_config()['fields'] = list(value)
+
+    @property
+    def naming_all_fields_ordered(self) -> list[str]:
+        return self.get_naming_config()['all_ordered']
+
+    @naming_all_fields_ordered.setter
+    def naming_all_fields_ordered(self, value):
+        self.get_naming_config()['all_ordered'] = list(value)
+
+    @property
+    def naming_separator(self) -> str:
+        return self.get_naming_config()['separator']
+
+    @naming_separator.setter
+    def naming_separator(self, value):
+        self.get_naming_config()['separator'] = value
+
+    @property
+    def naming_keep_extension(self) -> bool:
+        return self.get_naming_config()['keep_extension']
+
+    @naming_keep_extension.setter
+    def naming_keep_extension(self, value):
+        self.get_naming_config()['keep_extension'] = bool(value)
 
     def show_toast(self, message, toast_type='info'):
         # Prune any deleted/closed toasts safely before computing stack layout.
@@ -16598,8 +16992,10 @@ class MediaFlowWindow(QMainWindow):
         main_layout.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(206)
+        sidebar.setFixedWidth(228)
+        self._sidebar = sidebar
         sidebar_layout = QVBoxLayout(sidebar)
+        self._sidebar_layout = sidebar_layout
         sidebar_layout.setContentsMargins(12, 22, 12, 12)
         sidebar_layout.setSpacing(3)
 
@@ -16696,6 +17092,7 @@ class MediaFlowWindow(QMainWindow):
         divider = QFrame()
         divider.setObjectName("sidebarDivider")
         divider.setFixedHeight(1)
+        self._sidebar_divider = divider
         sidebar_layout.addWidget(divider)
         sidebar_layout.addSpacing(6)
         utilities = QHBoxLayout()
@@ -16777,6 +17174,20 @@ class MediaFlowWindow(QMainWindow):
         self.stacked_widget.addWidget(self.image_tab)
         self.stacked_widget.addWidget(self.audio_tab)
         self.stacked_widget.addWidget(self.pdf_tab)
+        # Host the AudioPlayerBar persistently in the left sidebar so playback
+        # controls remain accessible across Videos, Images, PDFs, and Smart Folders.
+        self.sidebar_audio_player = getattr(self.audio_tab, 'audio_player_bar', None)
+        if self.sidebar_audio_player is not None:
+            if self.audio_tab.layout() is not None:
+                self.audio_tab.layout().removeWidget(self.sidebar_audio_player)
+            self.sidebar_audio_player.setParent(self._sidebar)
+            self.sidebar_audio_player.set_sidebar_mode(True)
+            div_idx = self._sidebar_layout.indexOf(self._sidebar_divider)
+            if div_idx >= 0:
+                self._sidebar_layout.insertWidget(div_idx, self.sidebar_audio_player)
+                self._sidebar_layout.insertSpacing(div_idx + 1, 8)
+            else:
+                self._sidebar_layout.addWidget(self.sidebar_audio_player)
         self._library_count_timer = QTimer(self)
         self._library_count_timer.setSingleShot(True)
         self._library_count_timer.setInterval(80)
@@ -16904,10 +17315,22 @@ class MediaFlowWindow(QMainWindow):
 
         settings_layout.addWidget(appearance_sec)
 
-        # Custom Naming Template
+        # Custom Naming Template (per file type)
         naming_sec = QGroupBox("Custom Naming Template")
         naming_layout = QVBoxLayout(naming_sec)
         naming_layout.setSpacing(10)
+
+        # File type selector row
+        type_row = QHBoxLayout()
+        type_lbl = QLabel("File Type:")
+        type_lbl.setToolTip("Each file type keeps its own independent naming scheme")
+        self.naming_type_combo = QComboBox()
+        for mtype in NAMING_MEDIA_TYPES:
+            self.naming_type_combo.addItem(NAMING_MEDIA_TYPE_LABELS[mtype], mtype)
+        self.naming_type_combo.currentIndexChanged.connect(self._on_naming_type_changed)
+        type_row.addWidget(type_lbl)
+        type_row.addWidget(self.naming_type_combo, 1)
+        naming_layout.addLayout(type_row)
 
         # Delimiter input row
         sep_row = QHBoxLayout()
@@ -17502,6 +17925,9 @@ class MediaFlowWindow(QMainWindow):
         self.btn_nav_pdfs.style().polish(self.btn_nav_pdfs)
         if hasattr(self, 'smart_folder_nav_items'):
             for item in self.smart_folder_nav_items.values(): item.set_active(False)
+        page_type_map = {0: 'video', 1: 'image', 2: 'audio', 3: 'pdf'}
+        if index in page_type_map:
+            self._set_naming_editor_type(page_type_map[index])
 
     def _create_smart_folder_dialog(self):
         dialog = CreateSmartFolderDialog(parent=self)
@@ -17516,6 +17942,116 @@ class MediaFlowWindow(QMainWindow):
             self.add_smart_folder(name, new_type, new_query)
 
     BUILTIN_PAGE_TITLES = ("videos", "images", "audio", "pdfs")
+    FAVORITES_FOLDER_NAME = "Favorites"
+
+    def get_smart_folder_config(self, name: str) -> dict | None:
+        key = (name or "").strip().lower()
+        for cfg in getattr(self, 'smart_folders_config', []):
+            if isinstance(cfg, dict) and cfg.get('name', '').strip().lower() == key:
+                return cfg
+        return None
+
+    def ensure_special_folder(self, name: str, media_type: str = "all", query: str = "", switch_to: bool = False) -> dict | None:
+        existing = self.get_smart_folder_config(name)
+        if existing is not None:
+            if not isinstance(existing.get('files'), list):
+                existing['files'] = []
+            if switch_to:
+                self.switch_to_smart_folder(existing['name'])
+            return existing
+        clean_name = (name or "").strip()
+        if not clean_name or clean_name.lower() in self.BUILTIN_PAGE_TITLES:
+            return None
+        config = {'name': clean_name, 'type': media_type, 'query': query, 'files': [], 'manual': not bool((query or '').strip())}
+        self.smart_folders_config.append(config)
+        smart_tab = MediaTab(media_type, smart_query=query, is_smart_folder=True, smart_folder_name=clean_name)
+        self.stacked_widget.addWidget(smart_tab)
+        self.smart_folder_tabs[clean_name] = smart_tab
+        nav_item = SmartFolderNavItem(clean_name, parent=self)
+        nav_item.clicked.connect(self.switch_to_smart_folder)
+        nav_item.delete_clicked.connect(self.delete_smart_folder)
+        idx = self.smart_container_layout.count() - 1
+        self.smart_container_layout.insertWidget(idx, nav_item)
+        self.smart_folder_nav_items[clean_name] = nav_item
+        self._save_state()
+        if switch_to:
+            self.switch_to_smart_folder(clean_name)
+        return config
+
+    def is_file_in_special_folder(self, folder_name: str, filepath: str) -> bool:
+        cfg = self.get_smart_folder_config(folder_name)
+        if not cfg:
+            return False
+        target_key = _norm_key(filepath)
+        return any(_norm_key(p) == target_key for p in (cfg.get('files') or []) if isinstance(p, str))
+
+    def add_files_to_special_folder(self, folder_name: str, filepaths: list[str]) -> int:
+        cfg = self.get_smart_folder_config(folder_name)
+        if cfg is None:
+            cfg = self.ensure_special_folder(folder_name, media_type="all", query="", switch_to=False)
+        if cfg is None:
+            return 0
+        files = cfg.setdefault('files', [])
+        existing_keys = {_norm_key(p) for p in files if isinstance(p, str)}
+        added = 0
+        for fp in filepaths or []:
+            if not fp:
+                continue
+            abs_fp = os.path.abspath(fp)
+            k = _norm_key(abs_fp)
+            if k not in existing_keys:
+                files.append(abs_fp)
+                existing_keys.add(k)
+                added += 1
+        if added > 0:
+            self._save_state()
+            tab = self.smart_folder_tabs.get(cfg['name'])
+            if tab is not None:
+                self.refresh_smart_folder_tab(tab)
+        return added
+
+    def remove_files_from_special_folder(self, folder_name: str, filepaths: list[str]) -> int:
+        cfg = self.get_smart_folder_config(folder_name)
+        if not cfg or not isinstance(cfg.get('files'), list):
+            return 0
+        drop_keys = {_norm_key(fp) for fp in (filepaths or []) if fp}
+        if not drop_keys:
+            return 0
+        before = len(cfg['files'])
+        cfg['files'] = [p for p in cfg['files'] if isinstance(p, str) and _norm_key(p) not in drop_keys]
+        removed = before - len(cfg['files'])
+        if removed > 0:
+            self._save_state()
+            tab = self.smart_folder_tabs.get(cfg['name'])
+            if tab is not None:
+                self.refresh_smart_folder_tab(tab)
+        return removed
+
+    def toggle_files_in_special_folder(self, folder_name: str, filepaths: list[str]) -> tuple[bool, int]:
+        clean_paths = [os.path.abspath(fp) for fp in (filepaths or []) if fp]
+        if not clean_paths:
+            return (False, 0)
+        cfg = self.get_smart_folder_config(folder_name)
+        if cfg is not None and all(self.is_file_in_special_folder(cfg['name'], fp) for fp in clean_paths):
+            return (False, self.remove_files_from_special_folder(cfg['name'], clean_paths))
+        return (True, self.add_files_to_special_folder(folder_name, clean_paths))
+
+    def update_special_folder_filepath(self, old_path: str, new_path: str):
+        if not old_path or not new_path:
+            return
+        old_key = _norm_key(old_path)
+        new_abs = os.path.abspath(new_path)
+        changed = False
+        for cfg in getattr(self, 'smart_folders_config', []):
+            files = cfg.get('files') if isinstance(cfg, dict) else None
+            if not isinstance(files, list):
+                continue
+            for i, p in enumerate(files):
+                if isinstance(p, str) and _norm_key(p) == old_key:
+                    files[i] = new_abs
+                    changed = True
+        if changed:
+            self._debounced_save_state()
 
     def add_smart_folder(self, name: str, media_type: str, query: str):
         # Case-insensitive dedupe against existing smart folders AND the
@@ -17525,19 +18061,7 @@ class MediaFlowWindow(QMainWindow):
             QMessageBox.warning(self, "Reserved Name", f"'{name}' is a built-in page. Please choose another name."); return
         if any(isinstance(f, dict) and f.get('name', '').lower() == name.lower() for f in self.smart_folders_config):
             QMessageBox.warning(self, "Duplicate Folder", f"A Smart Folder named '{name}' already exists."); return
-        config = {'name': name, 'type': media_type, 'query': query}
-        self.smart_folders_config.append(config)
-        self._save_state()
-        smart_tab = MediaTab(media_type, smart_query=query, is_smart_folder=True)
-        self.stacked_widget.addWidget(smart_tab)
-        self.smart_folder_tabs[name] = smart_tab
-        nav_item = SmartFolderNavItem(name, parent=self)
-        nav_item.clicked.connect(self.switch_to_smart_folder)
-        nav_item.delete_clicked.connect(self.delete_smart_folder)
-        idx = self.smart_container_layout.count() - 1
-        self.smart_container_layout.insertWidget(idx, nav_item)
-        self.smart_folder_nav_items[name] = nav_item
-        self.switch_to_smart_folder(name)
+        self.ensure_special_folder(name, media_type=media_type, query=query, switch_to=True)
 
     def delete_smart_folder(self, name: str):
         reply = QMessageBox.question(self, "Delete Smart Folder", f"Are you sure you want to delete the Smart Folder '{name}'?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
@@ -17608,6 +18132,8 @@ class MediaFlowWindow(QMainWindow):
             self.btn_nav_pdfs.style().unpolish(self.btn_nav_pdfs)
             self.btn_nav_pdfs.style().polish(self.btn_nav_pdfs)
             for n, item in self.smart_folder_nav_items.items(): item.set_active(n == name)
+            if smart_tab.media_type in NAMING_MEDIA_TYPES:
+                self._set_naming_editor_type(smart_tab.media_type)
             self.refresh_smart_folder_tab(smart_tab)
 
     def refresh_smart_folders(self):
@@ -17630,16 +18156,41 @@ class MediaFlowWindow(QMainWindow):
         smart_tab._redo_history[:] = redo
         smart_tab.btn_undo.setEnabled(bool(history))
         smart_tab.btn_redo.setEnabled(bool(redo))
-        sources = []
-        if smart_tab.media_type in ['video', 'all'] and hasattr(self, 'video_tab'): sources.extend(self.video_tab.media_infos)
-        if smart_tab.media_type in ['image', 'all'] and hasattr(self, 'image_tab'): sources.extend(self.image_tab.media_infos)
-        if smart_tab.media_type in ['audio', 'all'] and hasattr(self, 'audio_tab'): sources.extend(self.audio_tab.media_infos)
-        if smart_tab.media_type in ['pdf', 'all'] and hasattr(self, 'pdf_tab'): sources.extend(self.pdf_tab.media_infos)
+        all_sources = []
+        for attr in ('video_tab', 'image_tab', 'audio_tab', 'pdf_tab'):
+            t = getattr(self, attr, None)
+            if t is not None and hasattr(t, 'media_infos'):
+                all_sources.extend(t.media_infos)
         seen = set()
         unique_sources = []
-        for info in sources:
-            if info.filepath not in seen: seen.add(info.filepath); unique_sources.append(info)
-        matching_infos = [info for info in unique_sources if matches_query(info, smart_tab.smart_query)]
+        for info in all_sources:
+            k = _norm_key(info.filepath)
+            if k not in seen:
+                seen.add(k)
+                unique_sources.append(info)
+
+        sf_name = getattr(smart_tab, 'smart_folder_name', '')
+        if not sf_name:
+            for n, t in getattr(self, 'smart_folder_tabs', {}).items():
+                if t is smart_tab:
+                    sf_name = n
+                    smart_tab.smart_folder_name = n
+                    break
+        cfg = self.get_smart_folder_config(sf_name) if (sf_name and hasattr(self, 'get_smart_folder_config')) else None
+        pinned_keys = {_norm_key(p) for p in (cfg.get('files') or []) if isinstance(p, str)} if cfg else set()
+        query_str = (getattr(smart_tab, 'smart_query', '') or '').strip()
+        is_manual_only = bool(cfg and cfg.get('manual', False) and not query_str)
+
+        matching_infos = []
+        for info in unique_sources:
+            is_pinned = _norm_key(info.filepath) in pinned_keys
+            type_ok = smart_tab.media_type in (info.media_type, 'all')
+            if is_manual_only:
+                is_query_match = False
+            else:
+                is_query_match = type_ok and matches_query(info, query_str)
+            if is_pinned or is_query_match:
+                matching_infos.append(info)
         smart_tab.table.setSortingEnabled(False)
         for info in matching_infos: smart_tab._on_file_found(info)
         smart_tab.table.setSortingEnabled(True)
@@ -17850,7 +18401,46 @@ class MediaFlowWindow(QMainWindow):
         if not getattr(self, 'rename_presets', None):
             self.rename_presets = {DEFAULT_PRESET_NAME: self._current_naming_as_preset()}
 
-    def _apply_naming_config(self, fields, ordered, separator, keep_extension):
+    def _set_naming_editor_type(self, media_type: str):
+        mtype = self._normalize_naming_type(media_type)
+        self._naming_editor_type = mtype
+        if hasattr(self, 'naming_type_combo'):
+            idx = self.naming_type_combo.findData(mtype)
+            if idx >= 0 and self.naming_type_combo.currentIndex() != idx:
+                self.naming_type_combo.blockSignals(True)
+                self.naming_type_combo.setCurrentIndex(idx)
+                self.naming_type_combo.blockSignals(False)
+        self._sync_naming_editor_ui()
+
+    def _on_naming_type_changed(self, _index: int):
+        mtype = self.naming_type_combo.currentData() if hasattr(self, 'naming_type_combo') else 'video'
+        self._naming_editor_type = self._normalize_naming_type(mtype)
+        self._sync_naming_editor_ui()
+
+    def _sync_naming_editor_ui(self):
+        if not hasattr(self, 'separator_input') or not hasattr(self, 'template_list'):
+            return
+        cfg = self.get_naming_config(self._naming_editor_type)
+        self.separator_input.blockSignals(True)
+        self.separator_input.setText(cfg['separator'])
+        self.separator_input.blockSignals(False)
+        self.keep_extension_checkbox.blockSignals(True)
+        self.keep_extension_checkbox.setChecked(bool(cfg['keep_extension']))
+        self.keep_extension_checkbox.blockSignals(False)
+        self.template_list.blockSignals(True)
+        self.template_list.model().blockSignals(True)
+        self.template_list.clear()
+        for f_name in cfg['all_ordered']:
+            item = QListWidgetItem(f_name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsDragEnabled)
+            item.setCheckState(Qt.CheckState.Checked if FIELD_MAP.get(f_name) in cfg['fields'] else Qt.CheckState.Unchecked)
+            self.template_list.addItem(item)
+        self.template_list.model().blockSignals(False)
+        self.template_list.blockSignals(False)
+        self._update_template_preview()
+
+    def _apply_naming_config(self, fields, ordered, separator, keep_extension, media_type: str | None = None):
+        mtype = self._normalize_naming_type(media_type)
         separator = re.sub(r'[\\/:*?"<>|]', '', str(separator or ' '))[:8] or ' '
         fields = [f for f in (fields or []) if f in FIELD_MAP.values()]
         reconciled, seen = [], set()
@@ -17858,28 +18448,17 @@ class MediaFlowWindow(QMainWindow):
             if isinstance(f_name, str) and f_name in FIELD_MAP and f_name not in seen:
                 reconciled.append(f_name)
                 seen.add(f_name)
-        self.naming_fields = fields
-        self.naming_all_fields_ordered = reconciled
-        self.naming_separator = separator
-        self.naming_keep_extension = bool(keep_extension)
-        self.separator_input.blockSignals(True)
-        self.separator_input.setText(self.naming_separator)
-        self.separator_input.blockSignals(False)
-        self.keep_extension_checkbox.blockSignals(True)
-        self.keep_extension_checkbox.setChecked(self.naming_keep_extension)
-        self.keep_extension_checkbox.blockSignals(False)
-        self.template_list.blockSignals(True)
-        self.template_list.model().blockSignals(True)
-        self.template_list.clear()
-        for f_name in self.naming_all_fields_ordered:
-            item = QListWidgetItem(f_name)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsDragEnabled)
-            item.setCheckState(Qt.CheckState.Checked if FIELD_MAP[f_name] in self.naming_fields else Qt.CheckState.Unchecked)
-            self.template_list.addItem(item)
-        self.template_list.model().blockSignals(False)
-        self.template_list.blockSignals(False)
-        self._update_template_preview()
-        self._on_naming_template_changed()
+        cfg = self.get_naming_config(mtype)
+        cfg['fields'] = fields
+        cfg['all_ordered'] = reconciled
+        cfg['separator'] = separator
+        cfg['keep_extension'] = bool(keep_extension)
+        if mtype == self._naming_editor_type:
+            self._sync_naming_editor_ui()
+            self._on_naming_template_changed()
+        else:
+            self._debounced_save_state()
+            self._refresh_all_tab_previews()
 
     def _maybe_apply_folder_profile(self, folders):
         for folder in folders or []:
@@ -18205,6 +18784,7 @@ class MediaFlowWindow(QMainWindow):
                 'naming_fields': self.naming_fields,
                 'naming_all_fields_ordered': self.naming_all_fields_ordered,
                 'naming_keep_extension': self.naming_keep_extension,
+                'naming_configs': self.naming_configs,
                 'open_with_apps': getattr(self, 'open_with_apps', []),
                 # FEATURE (v2.5): presets + folder profiles
                 'rename_presets': getattr(self, 'rename_presets', {}),
@@ -18364,58 +18944,56 @@ class MediaFlowWindow(QMainWindow):
             ThemeManager.apply_theme(self, saved_theme, saved_accent)
         run_section('theme', _theme, destructive=False)
 
-        # ── Custom Naming Template ──
-        def _naming():
-            sep = state.get('naming_separator', ' ')
+        # ── Custom Naming Template (per file type, with legacy fallback) ──
+        def _sanitize_naming_entry(raw_entry, fallback_entry):
+            if not isinstance(raw_entry, dict):
+                raw_entry = {}
+            sep = raw_entry.get('separator', fallback_entry['separator'])
             if not isinstance(sep, str):
                 sep = ' '
-            # Same rule as the live editor: a crafted config must not inject
-            # path separators into every generated filename.
             sep = re.sub(r'[\\/:*?"<>|]', '', sep)[:8] or ' '
-            self.naming_separator = sep
-            fields = state.get('naming_fields', list(DEFAULT_NAMING_FIELDS))
-            self.naming_fields = [f for f in fields if f in FIELD_MAP.values()] if isinstance(fields, list) else list(DEFAULT_NAMING_FIELDS)
-            ordered = state.get('naming_all_fields_ordered', None)
-            if not isinstance(ordered, list):
-                ordered = list(DEFAULT_NAMING_FIELDS_ORDERED)
-            # Reconcile against FIELD_MAP: keep known fields in their saved
-            # order, drop unknown leftovers, and append fields added by newer
-            # versions so they actually appear for existing configs.
+            raw_fields = raw_entry.get('fields', fallback_entry['fields'])
+            fields = [f for f in raw_fields if f in FIELD_MAP.values()] if isinstance(raw_fields, list) else list(fallback_entry['fields'])
+            raw_ordered = raw_entry.get('all_ordered', fallback_entry['all_ordered'])
+            if not isinstance(raw_ordered, list):
+                raw_ordered = list(fallback_entry['all_ordered'])
             reconciled, seen = [], set()
-            for f_name in ordered + list(DEFAULT_NAMING_FIELDS_ORDERED):
+            for f_name in raw_ordered + list(DEFAULT_NAMING_FIELDS_ORDERED):
                 if isinstance(f_name, str) and f_name in FIELD_MAP and f_name not in seen:
                     reconciled.append(f_name); seen.add(f_name)
-            dropped = [f for f in ordered if isinstance(f, str) and f not in FIELD_MAP]
+            dropped = [f for f in raw_ordered if isinstance(f, str) and f not in FIELD_MAP]
             if dropped:
                 logger.warning("Dropping unknown naming fields from config: %s", dropped)
-            self.naming_all_fields_ordered = reconciled
-            self.naming_keep_extension = bool(state.get('naming_keep_extension', True))
+            keep_ext = bool(raw_entry.get('keep_extension', fallback_entry['keep_extension']))
+            return {
+                'fields': fields,
+                'all_ordered': reconciled,
+                'separator': sep,
+                'keep_extension': keep_ext,
+            }
+
+        def _naming():
+            legacy_has_custom = any(k in state for k in ('naming_separator', 'naming_fields', 'naming_all_fields_ordered', 'naming_keep_extension'))
+            legacy_entry = {
+                'separator': state.get('naming_separator', ' '),
+                'fields': state.get('naming_fields', list(DEFAULT_NAMING_FIELDS)),
+                'all_ordered': state.get('naming_all_fields_ordered', list(DEFAULT_NAMING_FIELDS_ORDERED)),
+                'keep_extension': state.get('naming_keep_extension', True),
+            }
+            saved_configs = state.get('naming_configs', None)
+            new_configs = {}
+            for mtype in NAMING_MEDIA_TYPES:
+                default_cfg = DEFAULT_NAMING_CONFIGS[mtype]
+                if isinstance(saved_configs, dict) and isinstance(saved_configs.get(mtype), dict):
+                    new_configs[mtype] = _sanitize_naming_entry(saved_configs[mtype], default_cfg)
+                elif legacy_has_custom:
+                    new_configs[mtype] = _sanitize_naming_entry(legacy_entry, default_cfg)
+                else:
+                    new_configs[mtype] = _sanitize_naming_entry({}, default_cfg)
+            self.naming_configs = new_configs
             apps = state.get('open_with_apps', [])
             self.open_with_apps = apps if isinstance(apps, list) else []
-
-            # Sync Custom Naming Template settings UI widgets
-            self.separator_input.blockSignals(True)
-            self.separator_input.setText(self.naming_separator)
-            self.separator_input.blockSignals(False)
-
-            self.keep_extension_checkbox.blockSignals(True)
-            self.keep_extension_checkbox.setChecked(self.naming_keep_extension)
-            self.keep_extension_checkbox.blockSignals(False)
-
-            self.template_list.blockSignals(True)
-            self.template_list.model().blockSignals(True)
-            self.template_list.clear()
-            for f_name in self.naming_all_fields_ordered:
-                item = QListWidgetItem(f_name)
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsDragEnabled)
-                config_key = FIELD_MAP[f_name]
-                is_checked = config_key in self.naming_fields
-                item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
-                self.template_list.addItem(item)
-            self.template_list.model().blockSignals(False)
-            self.template_list.blockSignals(False)
-
-            self._update_template_preview()
+            self._sync_naming_editor_ui()
         run_section('naming template', _naming)
 
         # ── Global mute (non-destructive) ──
@@ -18586,7 +19164,7 @@ class MediaFlowWindow(QMainWindow):
                 try:
                     if not isinstance(sf, dict):
                         raise TypeError("entry is not an object")
-                    name = sf['name']; media_type = sf['type']; query = sf['query']
+                    name = sf['name']; media_type = sf.get('type', 'all'); query = sf.get('query', '')
                     if not isinstance(name, str) or not name.strip():
                         raise TypeError("'name' must be a non-empty string")
                     if name.strip().lower() in self.BUILTIN_PAGE_TITLES:
@@ -18595,13 +19173,15 @@ class MediaFlowWindow(QMainWindow):
                     if media_type not in ('video', 'image', 'audio', 'pdf', 'all'):
                         raise ValueError(f"unknown media type {media_type!r}")
                     if not isinstance(query, str): query = str(query)
+                    raw_files = sf.get('files', [])
+                    files = [p for p in raw_files if isinstance(p, str) and p.strip()] if isinstance(raw_files, list) else []
                 except (KeyError, TypeError, ValueError) as se:
                     # Broadened from KeyError-only: non-dict entries / non-string
                     # names previously escaped and aborted the whole load.
                     logger.warning("Skipping malformed smart folder entry (%s): %s", se, sf)
                     continue
                 if any(isinstance(f, dict) and f['name'].lower() == name.lower() for f in self.smart_folders_config): continue
-                config = {'name': name, 'type': media_type, 'query': query}
+                config = {'name': name, 'type': media_type, 'query': query, 'files': files, 'manual': bool(sf.get('manual', not bool(query.strip())))}
                 self.smart_folders_config.append(config)
                 nav_item = SmartFolderNavItem(name, parent=self)
                 nav_item.clicked.connect(self.switch_to_smart_folder)
@@ -18648,7 +19228,7 @@ class MediaFlowWindow(QMainWindow):
                     break
         if config is None:
             return None
-        smart_tab = MediaTab(config['type'], smart_query=config['query'], is_smart_folder=True)
+        smart_tab = MediaTab(config['type'], smart_query=config.get('query', ''), is_smart_folder=True, smart_folder_name=name)
         self.stacked_widget.addWidget(smart_tab)
         self.smart_folder_tabs[name] = smart_tab
         target_ts = int(getattr(self, 'thumb_size', 130))

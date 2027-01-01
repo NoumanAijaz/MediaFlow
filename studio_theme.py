@@ -149,9 +149,12 @@ QGroupBox { color: $text; font-size: 13px; font-weight: 600; background: $surfac
 QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px;
     padding: 0px 5px; background: $surface; color: $text; }
 QMenu { color: $text; background: $surface; border: 1px solid $line; border-radius: 6px; padding: 4px; }
-QMenu::item { padding: 6px 22px 6px 10px; border-radius: 3px; }
+QMenu::item { padding: 6px 26px 6px 12px; border-radius: 4px; }
 QMenu::item:selected { background: $selected; color: $accent; }
 QMenu::item:disabled { color: $disabled; }
+QMenu::indicator { width: 14px; height: 14px; margin-left: 4px; border-radius: 3px; border: 1px solid $line; background: $raised; }
+QMenu::indicator:checked { background: $accent; border-color: $accent; }
+QMenu::right-arrow { width: 10px; height: 10px; right: 8px; }
 QMenu::separator { background: $line; height: 1px; margin: 4px 6px; }
 
 QAbstractItemView { color: $text; background: $surface; alternate-background-color: $raised;
@@ -208,4 +211,33 @@ QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
 #viewerHudMeta { color: $muted; font-size: 12px; font-weight: 500; }
 #speedPillBtn { background: $raised; color: $accent; border: 1px solid $line; border-radius: 4px; padding: 0px 8px; font-size: 11px; font-weight: 600; }
 #speedPillBtn:hover { border-color: $accent; background: $selected; }
+
+#audioPlayerBar[sidebar="true"] {
+    background: $surface; border: 1px solid $line; border-radius: 8px;
+}
+#audioPlayerBar[sidebar="true"] QLabel { background: transparent; }
+#audioPlayerBar[sidebar="true"] QPushButton {
+    background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 0px;
+}
+#audioPlayerBar[sidebar="true"] QPushButton:hover {
+    background: $hover; border-color: $line;
+}
+#audioPlayerBar[sidebar="true"] QPushButton#btnDockPlay {
+    background: $accent; color: $on_action; border: none; border-radius: 16px;
+}
+#audioPlayerBar[sidebar="true"] QPushButton#btnDockPlay:hover {
+    border: 1px solid $text;
+}
+#audioPlayerBar[sidebar="true"] #sidebarAudioTitle {
+    color: $text; font-size: 12px; font-weight: 600;
+}
+#audioPlayerBar[sidebar="true"] #sidebarAudioSubtitle {
+    color: $muted; font-size: 10px;
+}
+#audioPlayerBar[sidebar="true"] #sidebarAudioTime {
+    color: $muted; font-size: 10px; font-family: monospace;
+}
+#namingTypeBadge {
+    color: $accent; background: $selected; border-radius: 3px; padding: 2px 6px; font-size: 11px; font-weight: 600;
+}
 """)
